@@ -37,8 +37,8 @@ class AirportApp(Editor20):
         try:self._theme_preference=config.getboolean('display','dark_mode24',fallback=None)
         except ValueError:self._theme_preference=None
         apply();super().__init__(scene if scene is not None else AirportScene.load(Path(__file__).with_name('ZSQD.ACP')))
-        try:self.gpu_requested=config.getboolean('display','gpu_viewport',fallback=False)
-        except ValueError:self.gpu_requested=False
+        try:self.gpu_requested=config.getboolean('display','gpu_viewport',fallback=True)
+        except ValueError:self.gpu_requested=True
         self.gpu_active=self.canvas.enable_gpu49() if self.gpu_requested else False
         self.view_tools21_2 = ViewTools(self)
         from lighting_view import LightingView

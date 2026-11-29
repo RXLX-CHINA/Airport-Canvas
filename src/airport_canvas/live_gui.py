@@ -43,7 +43,7 @@ def live_demo():
 
 
 def build_frame(data,options,multicore=True):
-    scene=AirportScene(data)
+    scene=AirportScene(data,share_data=True,validate=False)
     scene.multicore_enabled=multicore
     start=time.perf_counter()
     stand_designs={}
@@ -231,6 +231,11 @@ class LiveEditor(EditorApp):
         self._fit_after_open=self.scene
 
     def refresh(self):
+        if (getattr(self,'_rendered_scene50',None) is self.scene
+                and self.__dict__.get('_generated_revision')==(self.scene,self.scene.revision)
+                and self._frame_key==self.current_frame_key()
+                and self._future is None and not self._pending_frame):
+            self.highlight_tool();self.update_inspector();self.update_title();self.redraw();return
         if getattr(self,'_rendered_scene50',None) is self.scene and (
                 self._large_scene50()
                 or any(a['kind']=='STAND' and a['props'].get('helicopter_stand')
@@ -265,12 +270,19 @@ class LiveEditor(EditorApp):
         self._pending_frame=True
         if self._render_after:self.after_cancel(self._render_after)
         self._render_after=self.after(16,self.start_frame)
+    def _frame_snapshot(self):
+        """Reuse one immutable snapshot while the document revision is unchanged."""
+        cached=getattr(self,'_frame_snapshot50',None)
+        if cached is None or cached[0] is not self.scene or cached[1]!=self.scene.revision:
+            cached=(self.scene,self.scene.revision,copy.deepcopy(self.scene.data))
+            self._frame_snapshot50=cached
+        return cached[2]
     def start_frame(self):
         self._render_after=None
         if self._future is not None:return
         key=self.current_frame_key();self._pending_frame=False;self._frame_key=key
         self.show_processing('frame','正在计算编辑预览')
-        self._future=self._executor.submit(build_frame,copy.deepcopy(self.scene.data),self.options(),getattr(self,'multicore_enabled',True))
+        self._future=self._executor.submit(build_frame,self._frame_snapshot(),self.options(),getattr(self,'multicore_enabled',True))
         self._poll_after=self.after(10,self.poll_frame)
     def poll_frame(self):
         self._poll_after=None

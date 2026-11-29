@@ -19,25 +19,27 @@ class Canvas(Scrollable,Widget):
     native=W.QGraphicsView;class_name='Canvas'
     def __init__(self,*args,**kw):self._items={};self._tags=defaultdict(set);self._item_id=0;self._z=0;self._embedded=[];self._map_visible21=None;self._map_visibility_dirty21=False;super().__init__(*args,**kw)
     def make_native(self,master):
-        q=super().make_native(master);self.scene=W.QGraphicsScene(q);q.setScene(self.scene);q.setFrameShape(W.QFrame.Shape.NoFrame);q.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop);q.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setRenderHints(G.QPainter.RenderHint.Antialiasing|G.QPainter.RenderHint.TextAntialiasing|G.QPainter.RenderHint.SmoothPixmapTransform);q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontSavePainterState,False);q.setMouseTracking(True);q.viewport().setMouseTracking(True);q.viewport()._ac_wrapper=weakref.ref(self);q.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        q=super().make_native(master);self.scene=W.QGraphicsScene(q);q.setScene(self.scene);q.setFrameShape(W.QFrame.Shape.NoFrame);q.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop);q.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setRenderHints(G.QPainter.RenderHint.Antialiasing|G.QPainter.RenderHint.TextAntialiasing|G.QPainter.RenderHint.SmoothPixmapTransform);q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontSavePainterState,False);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing,True);q.setCacheMode(W.QGraphicsView.CacheModeFlag.CacheBackground);q.setMouseTracking(True);q.viewport().setMouseTracking(True);q.viewport()._ac_wrapper=weakref.ref(self);q.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         q.verticalScrollBar().valueChanged.connect(lambda *_:self._scroll_changed());return q
     def enable_gpu49(self):
         """Switch the main scene viewport only when Qt can create a GL context."""
         if G.QGuiApplication.platformName() in ('offscreen','minimal','vnc'):return False
-        try:from PySide6.QtOpenGLWidgets import QOpenGLWidget
-        except ImportError:return False
-        context=G.QOpenGLContext()
-        if not context.create() or not context.isValid():return False
-        surface=G.QOffscreenSurface();surface.setFormat(context.format());surface.create()
-        if not surface.isValid() or not context.makeCurrent(surface):return False
-        context.doneCurrent()
-        viewport=QOpenGLWidget()
-        viewport.setFormat(context.format())
-        viewport._ac_wrapper=weakref.ref(self)
-        self.q.setViewport(viewport)
-        viewport.setMouseTracking(True)
-        self.q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
-        return True
+        try:
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget
+            context=G.QOpenGLContext()
+            if not context.create() or not context.isValid():return False
+            surface=G.QOffscreenSurface();surface.setFormat(context.format());surface.create()
+            if not surface.isValid() or not context.makeCurrent(surface):return False
+            context.doneCurrent()
+            viewport=QOpenGLWidget()
+            viewport.setFormat(context.format())
+            viewport._ac_wrapper=weakref.ref(self)
+            self.q.setViewport(viewport)
+            viewport.setMouseTracking(True)
+            self.q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+            return True
+        except Exception:
+            return False
 
     def configure(self,cnf=None,**kw):
         super().configure(cnf,**kw)
@@ -114,7 +116,7 @@ class Canvas(Scrollable,Widget):
     def update_layer_opacity(self,identifier,opacity):
         record=self._items[identifier]
         if 'original_opacity' in record:record['original_opacity']=opacity
-        else:record['q'].setOpacity(opacity)
+        elif record['q'].opacity()!=opacity:record['q'].setOpacity(opacity)
     def create_line(self,*coords,**kw):return self._create('line',coords,**kw)
     def create_polygon(self,*coords,**kw):return self._create('polygon',coords,**kw)
     def create_rectangle(self,*coords,**kw):return self._create('rectangle',coords,**kw)

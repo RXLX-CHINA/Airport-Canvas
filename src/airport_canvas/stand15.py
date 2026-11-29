@@ -164,7 +164,29 @@ def geometry(a,scene=None):
         branches.append(dict(key=str(side),points=pts,number=number,index=len(branches),default_station=default))
     return base,branches
 
+_DESIGN_CACHE={}
+def _freeze15(value):
+    if isinstance(value,dict):return tuple(sorted((str(k),_freeze15(v)) for k,v in value.items()))
+    if isinstance(value,(list,tuple)):return tuple(_freeze15(v) for v in value)
+    return value
+def _design_key15(a,scene):
+    props=a.get('props',{});axis=None;entry=props.get('entry_asset')
+    if scene is not None and entry:
+        parent=__import__('model20').axis(scene,entry)
+        if parent:axis=(parent.get('points'),parent.get('props',{}).get('width'))
+    go=scene.data.get('generated_overrides',{}) if scene is not None else {}
+    prefix='AUTO:'+(a.get('id') or '')+':STAND_NUMBER'
+    overrides=tuple(sorted((item,repr(value)) for item,value in go.items() if item.startswith(prefix)))
+    return (_freeze15(a.get('id')),_freeze15(a.get('points')),_freeze15(props),_freeze15(axis),_freeze15(overrides))
 def design(a,scene=None):
+    if scene is None:return _design15(a,scene)
+    key=_design_key15(a,scene);hit=_DESIGN_CACHE.get(key)
+    if hit is not None:return copy.deepcopy(hit)
+    result=_design15(a,scene)
+    if len(_DESIGN_CACHE)>=256:_DESIGN_CACHE.clear()
+    _DESIGN_CACHE[key]=copy.deepcopy(result)
+    return result
+def _design15(a,scene=None):
     from geometry11 import polygon,LineString,unary_union,lines
     from marking_catalog import primitives
     base,branches=geometry(a,scene);p=a['props'];kind=p.get('lead_type','A');kind='C' if kind=='ICAO' else kind;numbers=[];full=[];h=p.get('number_height',4);margin=p.get('number_clearance15',1.)
