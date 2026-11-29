@@ -98,12 +98,34 @@ py -3.12 build_windows.py --iscc "D:\Program Files\Inno Setup 7\ISCC.exe"
 
 单独构建绿色版时使用 `py -3.12 build_windows.py --portable-only`。产物位于 `release/`。如果 `py` 找不到 Python，可在确认 `python --version` 指向 3.12 后，用 `python` 代替 `py -3.12`。
 
+### macOS
+
+macOS 版使用同一套源码，从源码运行只需要 Python 3.12。在仓库根目录运行。
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python src/airport_canvas/gui.py
+```
+
+构建应用程序包和 DMG。Nuitka 需要 C 编译器，因此构建还需要 Xcode Command Line Tools（`xcode-select --install`）。最终用户运行构建好的应用时无需安装。
+
+```bash
+.venv/bin/python -m pip install Nuitka
+.venv/bin/python build_macos.py
+```
+
+产物为 `release/Airport Canvas.app` 和 `release/AirportCanvas_<版本>_macOS_<架构>.dmg`，架构与构建所用的 Python 一致。加 `--app-only` 可跳过 DMG。默认使用临时签名，未经 Apple 公证，在其他 Mac 上首次打开时需要在「系统设置 → 隐私与安全性」中允许。有 Developer ID 证书时可用 `--sign-identity` 指定。
+
+macOS 上快捷键中的 `Ctrl` 对应 `⌘`，`Alt` 对应 `⌥`，`Delete` 也可以用退格键。首选项保存在 `~/Library/Application Support/Airport Canvas/`。
+
 ## 仓库导览
 
 ```text
 src/airport_canvas/   Application modules and runtime resources
 docs/images/          Screenshots used by this README
 build_windows.py      Windows build entry point
+build_macos.py        macOS build entry point
 AirportCanvas.iss     Inno Setup configuration
 requirements.txt      Python dependencies
 COPYING               GPLv3 license text
@@ -137,6 +159,8 @@ Airport Canvas 自有代码采用 **GPL-3.0-only**。第三方库、字体及素
 If Windows x64 downloads are available under **Releases**, extract the entire portable ZIP and run `AirportCanvas.exe`, or use the installer for Start menu and `.ACP` file integration. Open [ZSQD.ACP](src/airport_canvas/ZSQD.ACP) to explore the editor. See the [English quick start](src/airport_canvas/QUICK_START_EN.md) and [feature overview](src/airport_canvas/FEATURES_EN.md).
 
 To run from source, install requirements with `py -3.12 -m pip install -r requirements.txt` and run `py -3.12 src/airport_canvas/gui.py`. To build, use Windows x64, Python 3.12 x64, Visual Studio C++ Build Tools, Nuitka and Inno Setup. Run `py -3.12 build_windows.py --iscc "PATH_TO_ISCC.exe"` with the actual compiler path. Use `--portable-only` for the portable build. Outputs are written to `release/`.
+
+On macOS, running from source needs only Python 3.12. Create a virtual environment with `python3.12 -m venv .venv`, install requirements with `.venv/bin/python -m pip install -r requirements.txt` and run `.venv/bin/python src/airport_canvas/gui.py`. To build, install Nuitka and the Xcode Command Line Tools (`xcode-select --install`), which provide the C compiler Nuitka needs, then run `.venv/bin/python build_macos.py`. End users of the built app need neither. This writes `Airport Canvas.app` and a DMG to `release/` for the architecture of the Python that built it. The bundle is signed ad hoc and is not notarized, so other Macs must allow it under System Settings → Privacy & Security on first launch. Pass `--sign-identity` to sign with a Developer ID certificate. Shortcuts use `⌘` in place of `Ctrl` and `⌥` in place of `Alt`.
 
 ### Illustrated workflows
 

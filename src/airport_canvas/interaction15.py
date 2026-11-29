@@ -11,6 +11,7 @@ def work_area(widget):
             rect=RECT()
             if ctypes.windll.user32.SystemParametersInfoW(0x0030,0,ctypes.byref(rect),0):return rect.left,rect.top,rect.right,rect.bottom
         except (OSError,AttributeError):pass
+    if __import__('sys').platform=='darwin':return __import__('macos_support').work_area(widget)
     return 0,0,widget.winfo_screenwidth(),widget.winfo_screenheight()-48
 def window_geometry(area):
     x0,y0,x1,y1=area;aw=max(240,x1-x0);ah=max(180,y1-y0);w=min(1540,int(aw*.94));h=min(1000,int(ah*.92));return w,h,x0+(aw-w)//2,y0+(ah-h)//2

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from contextlib import contextmanager
 import math
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 import qt_compat as tk
@@ -682,7 +683,7 @@ class LiveEditor(EditorApp):
             c.create_line(w-35,45,w-35+dx*26,45+dy*26,arrow='last',fill='#526c7c',width=2,tags='overlay');c.create_text(w-35+dx*36,45+dy*36,text='N',tags='overlay',fill='#526c7c')
 
     def wheel(self,e):
-        p=self.world(e.x,e.y);self.zoom=max(.01,min(250,self.zoom*(1.15 if e.delta>0 else 1/1.15)))
+        p=self.world(e.x,e.y);self.zoom=max(.01,min(250,self.zoom*(1.15**max(-3,min(3,e.delta/120)) if sys.platform=='darwin' else 1.15 if e.delta>0 else 1/1.15)))
         x,y=self.screen(p)
         self.origin=[self.origin[0]+e.x-x,self.origin[1]+e.y-y]
         if self._zoom_after:self.after_cancel(self._zoom_after)

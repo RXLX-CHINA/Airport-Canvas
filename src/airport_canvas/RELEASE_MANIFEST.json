@@ -63,6 +63,7 @@
     "lighting_model",
     "lighting_view",
     "live_gui",
+    "macos_support",
     "map_painter",
     "markdown15",
     "marking_catalog",
@@ -128,8 +129,8 @@
     "stand_overlap9",
     "stand_presets",
     "stand_preview",
-    "stand_pushback",
     "stand_profiles",
+    "stand_pushback",
     "stand_row47",
     "styles19",
     "taxiway",
@@ -162,6 +163,7 @@
     "inspector15",
     "interaction15",
     "layout14",
+    "macos_support",
     "markdown15",
     "marking_catalog",
     "marks11",
@@ -173,6 +175,7 @@
     "polygon_edit20_7",
     "project10",
     "property_rows",
+    "qt_core21",
     "qt_manual21",
     "roads10",
     "roads11",
@@ -366,6 +369,7 @@
     "view_tools21_2.py": "12720e404a1f6f6d495a084e84bb6c5caed4d6b747e9e2da541d182b1ebc9646",
     "workflow18.py": "32656012e1a8589608be3af0e5a07af9fdae5e26b078cfd2ca8be654f2632dd2",
     "workspace20_18.py": "6220ab719d6b2495e0093bc1b11ff00e658a9bed475a34875f23e6c3d500936a",
-    "ZSQD.ACP": "4d0945a90dd150c1acf7844ced6d29220a85b847a69c83cbf0dc867df5c721cc"
+    "ZSQD.ACP": "4d0945a90dd150c1acf7844ced6d29220a85b847a69c83cbf0dc867df5c721cc",
+    "macos_support.py": "d61fd95f9230b7e65435089959fc048b1254f18c5781beaf668ef5427a46d79b"
   }
 }

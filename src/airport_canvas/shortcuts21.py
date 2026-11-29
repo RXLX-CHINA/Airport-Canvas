@@ -7,6 +7,12 @@ from interface_language import tr
 from qt_core21 import call
 
 PORTABLE=G.QKeySequence.SequenceFormat.PortableText
+MAC=__import__('sys').platform=='darwin'
+
+
+def shown(key):
+    """Key name as displayed to the user; stored bindings stay in portable form."""
+    return __import__('macos_support').key_text(key) if MAC else key
 
 # Identifier, legacy binding, default value, display name.
 COMMANDS=(
@@ -98,7 +104,7 @@ class Shortcuts:
         self.values=normalize(values)
         self.by_key={key:action for action,key in self.values.items() if key}
         for action,set_caption,caption in self.captions:
-            key=self.values[action].replace('Return','Enter')
+            key=shown(self.values[action].replace('Return','Enter'))
             set_caption(f'{caption}  {key}' if key else caption)
 
     def sync_captions(self):
@@ -121,6 +127,8 @@ class Shortcuts:
         modifiers=combo.keyboardModifiers() & ~C.Qt.KeyboardModifier.KeypadModifier
         name=key_name(G.QKeySequence(C.QKeyCombination(modifiers,combo.key())))
         action=self.by_key.get(name)
+        # Mac keyboards label Backspace as Delete; forward Delete needs Fn.
+        if action is None and MAC and name=='Backspace':action=self.by_key.get('Delete')
         if action is None:return False
         editing=wrapper.winfo_class() in ('Entry','Combobox','Text','Spinbox')
         if editing and (action not in GLOBAL_COMMANDS or (event.text() and event.text().isprintable())):return False
@@ -143,7 +151,7 @@ class Shortcuts:
         table.horizontalHeader().setSectionResizeMode(0,W.QHeaderView.ResizeMode.Stretch)
         editors={}
         for row,(action,_,default,label) in enumerate(COMMANDS):
-            for col,value in enumerate((tr(label),default)):
+            for col,value in enumerate((tr(label),shown(default))):
                 item=W.QTableWidgetItem(value)
                 item.setFlags(C.Qt.ItemFlag.ItemIsEnabled|C.Qt.ItemFlag.ItemIsSelectable)
                 table.setItem(row,col,item)
@@ -152,7 +160,7 @@ class Shortcuts:
             editor.setClearButtonEnabled(True)
             table.setCellWidget(row,2,editor)
         layout.addWidget(table)
-        fixed=W.QLabel('\n'.join(f'{tr(key)}  ·  {tr(label)}' for key,label in FIXED))
+        fixed=W.QLabel('\n'.join(f'{__import__("macos_support").hint_text(tr(key)) if MAC else tr(key)}  ·  {tr(label)}' for key,label in FIXED))
         fixed.setWordWrap(True)
         layout.addWidget(fixed)
         buttons=W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Save|W.QDialogButtonBox.StandardButton.Cancel|W.QDialogButtonBox.StandardButton.RestoreDefaults)

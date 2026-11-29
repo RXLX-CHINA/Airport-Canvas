@@ -180,6 +180,9 @@ class AirportApp(Editor20):
             help_menu.addAction(tr('快速入门'),self.quick_start)
             help_menu.addAction(tr('更新日志'),lambda:self.release_document('CHANGELOG.md',tr('更新日志')))
             help_menu.addAction(tr('关于 Airport Canvas'),self.show_release_about)
+        if sys.platform=='darwin':
+            from macos_support import assign_menu_roles
+            assign_menu_roles(self.q.menuBar(),('退出',tr('退出')),('关于','About'))
 
     def release_document(self,filename,title):
         from qt_manual21 import show
@@ -718,7 +721,10 @@ class AirportApp(Editor20):
                 warnings.warn(f'无法保存习惯设置：{exc}',RuntimeWarning)
         self.clear_recovery()
         self.destroy()
-        if self.__dict__.get('_owns_mainloop'):application().quit()
+        if self.__dict__.get('_owns_mainloop'):
+            # Quitting through Qt tears the process down in an order that crashes on macOS.
+            if sys.platform=='darwin':__import__('macos_support').exit_process()
+            application().quit()
 
     def destroy(self):
         if self._destroyed:return
@@ -1741,8 +1747,12 @@ def main():
     if len(sys.argv)==3 and sys.argv[1]=='--recovery-watchdog':
         from recovery_watchdog import watch
         return watch(sys.argv[2])
-    application()
+    qt=application()
     args=sys.argv[1:]
+    relay=None
+    if sys.platform=='darwin':
+        from macos_support import FileOpenRelay
+        relay=FileOpenRelay(qt)
     from user_settings34 import path,read,apply_scene,apply_window,migrate
     filename=path()
     migrate(filename)
@@ -1754,8 +1764,14 @@ def main():
     apply_window(app,config)
     from qt_core21 import C
     def open_at_startup():
-        if not app.offer_recovery() and args and args!=['--blank']:
+        requested=relay.take() if relay else None
+        if relay:relay.opener=lambda filename:app.open(Path(filename).resolve())
+        if app.offer_recovery():return
+        if requested:app.open(Path(requested).resolve())
+        elif args and args!=['--blank']:
             app.open(Path(args[0]).resolve())
     C.QTimer.singleShot(0,open_at_startup)
-    return app.mainloop()
+    code=app.mainloop()
+    if sys.platform=='darwin':__import__('macos_support').exit_process(code)
+    return code
 if __name__=='__main__':main()

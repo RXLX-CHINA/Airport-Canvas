@@ -17,6 +17,7 @@ def application():
             path=Path('C:/Windows/Fonts')/filename
             if path.is_file():G.QFontDatabase.addApplicationFont(str(path))
         _app.setStyle('Fusion');_app.setFont(G.QFont('Segoe UI',10));_app.installEventFilter(EventHub(_app))
+        if sys.platform=='darwin':__import__('macos_support').install_fonts(_app)
     return _app
 
 def report(exc):
@@ -29,11 +30,18 @@ def call(fn,*args):
     try:return fn(*args)
     except Exception as exc:report(exc)
 
+def _points(f,size):
+    # Point sizes in the controllers assume 96 dpi; macOS renders points at 72 dpi.
+    return __import__('macos_support').scaled_font(f,size) if sys.platform=='darwin' else f
+
+def error_log():
+    return __import__('macos_support').error_log() if sys.platform=='darwin' else Path(__file__).with_name('gui_error.log')
+
 def font(value):
     if isinstance(value,G.QFont):return value
     if not value:return application().font()
-    if isinstance(value,str):return G.QFont(value,10)
-    f=G.QFont(str(value[0]),abs(int(value[1])) if len(value)>1 else 10)
+    if isinstance(value,str):return _points(G.QFont(value,10),10)
+    f=_points(G.QFont(str(value[0]),abs(int(value[1])) if len(value)>1 else 10),abs(int(value[1])) if len(value)>1 else 10)
     if len(value)>2:f.setBold('bold' in str(value[2]));f.setItalic('italic' in str(value[2]))
     return f
 
@@ -432,7 +440,7 @@ class Window(Widget):
         self.q.setWindowIcon(icon)
     def iconbitmap(self,path):self.q.setWindowIcon(G.QIcon(path))
     def report_callback_exception(self,kind,value,tb):
-        message=''.join(traceback.format_exception(kind,value,tb));Path(__file__).with_name('gui_error.log').write_text(message,encoding='utf8');traceback.print_exception(kind,value,tb)
+        message=''.join(traceback.format_exception(kind,value,tb));error_log().write_text(message,encoding='utf8');traceback.print_exception(kind,value,tb)
         if application().platformName()!='offscreen':W.QMessageBox.critical(self.q,'操作失败',str(value)+'\n详细信息见 gui_error.log')
 class Tk(Window):pass
 class Toplevel(Window):

@@ -2,6 +2,7 @@
 from interface_language import tr
 import math
 import os
+import sys
 import time
 
 from qt_core21 import C, G, W, Qt
@@ -40,6 +41,9 @@ def memory_mib():
         query.argtypes = [wt.HANDLE,ct.POINTER(Counters),wt.DWORD]
         if query(process(),ct.byref(counter),counter.cb):
             return counter.working/2**20
+    elif sys.platform == 'darwin':
+        from macos_support import memory_mib as native_memory
+        return native_memory()
     else:
         try:
             with open('/proc/self/statm',encoding='ascii') as stat:
@@ -705,6 +709,15 @@ class ViewTools(C.QObject):
                 self.frame_count += 1
         elif kind==C.QEvent.Type.Resize:
             self.place_badge()
+        elif kind==C.QEvent.Type.NativeGesture and sys.platform == 'darwin':
+            from macos_support import pinch_delta
+            delta = pinch_delta(event)
+            if delta:
+                from types import SimpleNamespace
+                position = event.position()
+                self.app.wheel(SimpleNamespace(widget=self.app.canvas,x=int(position.x()),y=int(position.y()),
+                                               delta=delta,state=0,num=0,keysym='',char=''))
+                return True
         elif kind==C.QEvent.Type.MouseButtonPress and (
             event.button()==Qt.MouseButton.RightButton and event.modifiers() & Qt.KeyboardModifier.AltModifier
         ):

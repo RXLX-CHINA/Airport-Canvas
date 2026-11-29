@@ -2,10 +2,14 @@
 import configparser
 import json
 import os
+import sys
 from pathlib import Path
 
 FLAGS=('dark_mode24','grid_visible','nav_visible')
 def path():
+    if sys.platform=='darwin':
+        from macos_support import data_dir
+        return data_dir()/'preferences.aci'
     return Path(__file__).resolve().parent/'config'/'preferences.aci'
 
 
