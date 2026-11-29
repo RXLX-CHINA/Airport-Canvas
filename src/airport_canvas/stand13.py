@@ -301,11 +301,16 @@ def clip_work_zones_at_stands(items,marks,bridge_polygons=()):
         else:
             geometry=LineString(points+[points[0]] if item['type']=='polygon' else points)
             margin=item.get('width',.1)/2
-        nearby=tree.query(geometry.buffer(margin) if margin else geometry)
+        if margin:
+            x0,y0,x1,y1=geometry.bounds
+            query=polygon([[x0-margin,y0-margin],[x1+margin,y0-margin],[x1+margin,y1+margin],[x0-margin,y1+margin]])
+        else:
+            query=geometry
+        nearby=tree.query(query)
         owner=mark.get('owner')
         blockers=[shapes[i] for i in nearby if not bridge or not owner or safety[i].get('owner')!=owner]
         if not bridge:
-            blockers.extend(bridge_shapes[i] for i in bridge_tree.query(geometry.buffer(margin) if margin else geometry))
+            blockers.extend(bridge_shapes[i] for i in bridge_tree.query(query))
         if not blockers:
             result.append(item)
             continue

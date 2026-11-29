@@ -138,3 +138,14 @@ def simple_polygon(poly):
 def intersects_area(points,poly):
     return any(inside(p,poly) for p in points) or any(crossing(a,b,c,d) is not None
         for a,b in zip(points,points[1:]) for c,d in zip(poly,poly[1:]+poly[:1]))
+
+
+# Optional native provider (shadow experiment). Arithmetic is the same IEEE order,
+# but hypot differs by 1-2 ULP, so downstream GEOS results must be re-validated.
+if __import__('os').environ.get('AC_RUST') == '1':
+    import airport_core as _core
+    def distance(a,b): return _core.distance_py(a,b)
+    def length(points): return _core.length_py(points)
+    def unit(a,b): return _core.unit_py(a,b)
+    def at(points,station): return _core.at_py(points,station)
+    def project(points,p): return _core.project_py(points,p)

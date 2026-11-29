@@ -634,10 +634,37 @@ def _post_process(scene,base,generated,labels,facilities,board_enlarged=None):
         if opacity>0:visible.append(dict(item,opacity=opacity) if opacity<1 else item)
     return visible
 
-def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None,chart_guides=False,*,stand_designs=None):
+def _detail(items,lod=0,view=None):
+    """Render-side LOD and viewport culling.
+
+    Returns a *subset* of the full frame: no geometry or style is altered, so a
+    culled/LOD frame is always pixel-consistent with the full one inside the
+    kept area. ``lod`` keeps polygons, thick lines and large labels only.
+    """
+    min_text,min_line={1:(1.5,0.2),2:(4.,2.)}.get(lod,(0.,0.))
+    box=tuple(view) if view is not None else None
+    out=[]
+    for item in items:
+        if min_line or min_text:
+            kind=item['type']
+            if kind=='text':
+                if float(item.get('size') or 0)<min_text:continue
+            elif kind=='line':
+                if float(item.get('width') or 0)<min_line:continue
+        if box is not None:
+            points=item.get('points')
+            if points:
+                xs=[q[0] for q in points];ys=[q[1] for q in points]
+                if max(xs)<box[0] or min(xs)>box[2] or max(ys)<box[1] or min(ys)>box[3]:continue
+        out.append(item)
+    return out
+
+
+def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None,chart_guides=False,*,stand_designs=None,lod=0,view=None):
     base=_base_items(scene,labels,facilities,protection,generated,chart_guides,stand_designs)
     if chart_guides:return base['guide']
-    return _post_process(scene,base,base.get('generated',generated),labels,facilities,board_enlarged)
+    items=_post_process(scene,base,base.get('generated',generated),labels,facilities,board_enlarged)
+    return _detail(items,lod,view) if (lod or view is not None) else items
 
 def draw_owner(item,generated):
     oid=item['oid']
