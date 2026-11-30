@@ -5,6 +5,7 @@ from qt_core21 import *
 from qt_widgets21 import Scrollable
 import qt_core21 as core
 import shiboken6
+from gestures import Gesture,GestureType
 
 class PhotoImage:
     def __init__(self,image=None,master=None,file=None,**kw):
@@ -19,25 +20,27 @@ class Canvas(Scrollable,Widget):
     native=W.QGraphicsView;class_name='Canvas'
     def __init__(self,*args,**kw):self._items={};self._tags=defaultdict(set);self._item_id=0;self._z=0;self._embedded=[];self._map_visible21=None;self._map_visibility_dirty21=False;super().__init__(*args,**kw)
     def make_native(self,master):
-        q=super().make_native(master);self.scene=W.QGraphicsScene(q);q.setScene(self.scene);q.setFrameShape(W.QFrame.Shape.NoFrame);q.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop);q.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setRenderHints(G.QPainter.RenderHint.Antialiasing|G.QPainter.RenderHint.TextAntialiasing|G.QPainter.RenderHint.SmoothPixmapTransform);q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontSavePainterState,False);q.setMouseTracking(True);q.viewport().setMouseTracking(True);q.viewport()._ac_wrapper=weakref.ref(self);q.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        q=super().make_native(master);self.scene=W.QGraphicsScene(q);q.setScene(self.scene);q.setFrameShape(W.QFrame.Shape.NoFrame);q.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignTop);q.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff);q.setRenderHints(G.QPainter.RenderHint.Antialiasing|G.QPainter.RenderHint.TextAntialiasing|G.QPainter.RenderHint.SmoothPixmapTransform);q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontSavePainterState,False);q.setOptimizationFlag(W.QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing,True);q.setCacheMode(W.QGraphicsView.CacheModeFlag.CacheBackground);q.setMouseTracking(True);q.viewport().setMouseTracking(True);q.viewport()._ac_wrapper=weakref.ref(self);q.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         q.verticalScrollBar().valueChanged.connect(lambda *_:self._scroll_changed());return q
     def enable_gpu49(self):
         """Switch the main scene viewport only when Qt can create a GL context."""
         if G.QGuiApplication.platformName() in ('offscreen','minimal','vnc'):return False
-        try:from PySide6.QtOpenGLWidgets import QOpenGLWidget
-        except ImportError:return False
-        context=G.QOpenGLContext()
-        if not context.create() or not context.isValid():return False
-        surface=G.QOffscreenSurface();surface.setFormat(context.format());surface.create()
-        if not surface.isValid() or not context.makeCurrent(surface):return False
-        context.doneCurrent()
-        viewport=QOpenGLWidget()
-        viewport.setFormat(context.format())
-        viewport._ac_wrapper=weakref.ref(self)
-        self.q.setViewport(viewport)
-        viewport.setMouseTracking(True)
-        self.q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
-        return True
+        try:
+            from PySide6.QtOpenGLWidgets import QOpenGLWidget
+            context=G.QOpenGLContext()
+            if not context.create() or not context.isValid():return False
+            surface=G.QOffscreenSurface();surface.setFormat(context.format());surface.create()
+            if not surface.isValid() or not context.makeCurrent(surface):return False
+            context.doneCurrent()
+            viewport=QOpenGLWidget()
+            viewport.setFormat(context.format())
+            viewport._ac_wrapper=weakref.ref(self)
+            self.q.setViewport(viewport)
+            viewport.setMouseTracking(True)
+            self.q.setViewportUpdateMode(W.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+            return True
+        except Exception:
+            return False
 
     def configure(self,cnf=None,**kw):
         super().configure(cnf,**kw)
@@ -71,6 +74,58 @@ class Canvas(Scrollable,Widget):
         inverse,_=self.q.viewportTransform().inverted()
         if self._overlay_root21.transform()!=inverse:self._overlay_root21.setTransform(inverse)
         if self._grid_root21.transform()!=inverse:self._grid_root21.setTransform(inverse)
+        self._maybe_refresh_tile()
+    def enable_tile_cache(self,enabled):
+        """Opt-in raster cache: replace vector repaint on pan with one pixmap."""
+        self._tile_enabled=bool(enabled);self._tile_world=None;self._tile_scale=None
+        if enabled:
+            self.enable_world21()
+            if not hasattr(self,'_tile_item'):
+                self._tile_item=W.QGraphicsPixmapItem();self._tile_item.setZValue(5e8);self.scene.addItem(self._tile_item)
+            if not hasattr(self,'_tile_filter'):
+                self._tile_filter=_TileEventFilter(self);self.q.viewport().installEventFilter(self._tile_filter)
+            self._overlay_root21.setVisible(False);self._grid_root21.setVisible(False);self.refresh_tile(force=True)
+        else:
+            if getattr(self,'_tile_item',None):self._tile_item.setVisible(False)
+            if hasattr(self,'_overlay_root21'):self._overlay_root21.setVisible(True)
+            if hasattr(self,'_grid_root21'):self._grid_root21.setVisible(True)
+    def invalidate_tiles(self):
+        self._tile_world=None;self._tile_scale=None
+    def _maybe_refresh_tile(self):
+        if not getattr(self,'_tile_enabled',False) or getattr(self,'_interacting',False):return
+        scale=getattr(self,'_tile_scale',None);cur=self.q.transform().m11()
+        self.refresh_tile(force=(scale is None or abs(cur-scale)>abs(scale)*0.04))
+    def refresh_tile(self,force=False):
+        if not getattr(self,'_tile_enabled',False) or getattr(self,'_interacting',False):return
+        from tile_cache import render_rect
+        w,h=max(1,self.q.viewport().width()),max(1,self.q.viewport().height())
+        inv,_=self.q.viewportTransform().inverted();view=inv.mapRect(C.QRectF(0,0,w,h))
+        if not force and self._tile_world is not None and self._tile_world.contains(view):return
+        ext=view.adjusted(-view.width()*0.5,-view.height()*0.5,view.width()*0.5,view.height()*0.5)
+        px_w=max(1,int(round(ext.width()/view.width()*w)));px_h=max(1,int(round(ext.height()/view.height()*h)))
+        self._tile_item.setVisible(False)
+        old_rect=self.scene.sceneRect();self.scene.setSceneRect(ext)
+        try:
+            image=render_rect(self.scene,ext,px_w,px_h)
+        finally:
+            self.scene.setSceneRect(old_rect)
+        if image.isNull():return
+        self._tile_item.setPixmap(G.QPixmap.fromImage(image))
+        self._tile_item.setPos(ext.left(),ext.top())
+        self._tile_item.setTransform(G.QTransform().scale(ext.width()/px_w,ext.height()/px_h))
+        self._tile_item.setVisible(True)
+        self._overlay_root21.setVisible(False);self._grid_root21.setVisible(False)
+        self._tile_world=ext;self._tile_scale=self.q.transform().m11()
+    def _interact_start(self):
+        """Show live vectors while the user zooms/pans/edits; the tile is stale."""
+        if not getattr(self,'_tile_enabled',False) or self.__dict__.get('_interacting'):return
+        self._interacting=True
+        if getattr(self,'_tile_item',None):self._tile_item.setVisible(False)
+        if hasattr(self,'_overlay_root21'):self._overlay_root21.setVisible(True)
+        if hasattr(self,'_grid_root21'):self._grid_root21.setVisible(True)
+    def _interact_end(self):
+        self._interacting=False
+        if getattr(self,'_tile_enabled',False):self.refresh_tile(force=True)
     def _create(self,kind,coords,**options):
         if len(coords)==1 and isinstance(coords[0],(list,tuple)):coords=coords[0]
         coords=list(coords);self._item_id+=1;i=self._item_id;self._z+=1
@@ -114,7 +169,7 @@ class Canvas(Scrollable,Widget):
     def update_layer_opacity(self,identifier,opacity):
         record=self._items[identifier]
         if 'original_opacity' in record:record['original_opacity']=opacity
-        else:record['q'].setOpacity(opacity)
+        elif record['q'].opacity()!=opacity:record['q'].setOpacity(opacity)
     def create_line(self,*coords,**kw):return self._create('line',coords,**kw)
     def create_polygon(self,*coords,**kw):return self._create('polygon',coords,**kw)
     def create_rectangle(self,*coords,**kw):return self._create('rectangle',coords,**kw)
@@ -246,3 +301,39 @@ class Canvas(Scrollable,Widget):
     def tag_bind(self,target,sequence,callback):self.bind(sequence,callback,add='+')
     def canvasx(self,x):return self.q.mapToScene(int(x),0).x()
     def canvasy(self,y):return self.q.mapToScene(0,int(y)).y()
+
+class _TileEventFilter(C.QObject):
+    """Raster-tile interaction policy.
+
+    While the pointer is active (press/move/release/wheel) the canvas shows the
+    live vector items; once it has been idle for a moment the cached tile is
+    rebuilt for the new camera. Raw events are also translated into portable
+    ``Gesture`` intents so a touch backend can emit the same objects later.
+    """
+    def __init__(self,canvas):
+        super().__init__(canvas.q)
+        self.canvas=canvas;self._last=None
+        self.timer=C.QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(180)
+        self.timer.timeout.connect(self._idle)
+    def eventFilter(self,obj,event):
+        kind=event.type()
+        if kind in (C.QEvent.Type.Wheel,C.QEvent.Type.MouseButtonPress,C.QEvent.Type.MouseButtonDblClick,
+                    C.QEvent.Type.MouseMove,C.QEvent.Type.MouseButtonRelease):
+            self.canvas._interact_start();self.timer.start()
+            try:self._gesture(kind,event)
+            except Exception:pass
+        return False
+    def _gesture(self,kind,event):
+        handler=getattr(self.canvas,'gesture_handler',None)
+        if handler is None:return
+        point=event.position().toPoint() if hasattr(event,'position') else event.pos()
+        world=self.canvas.q.mapToScene(point)
+        if kind==C.QEvent.Type.Wheel:
+            steps=(event.angleDelta().y()/120.0) if hasattr(event,'angleDelta') else 0.
+            handler(Gesture(GestureType.WHEEL,world_x=world.x(),world_y=world.y(),scale=1.15**steps));return
+        last=self._last
+        if last is not None and kind==C.QEvent.Type.MouseMove:
+            dx,dy=world.x()-last[0],world.y()-last[1]
+            if dx or dy:handler(Gesture(GestureType.PAN,world_x=world.x(),world_y=world.y(),dx=dx,dy=dy))
+        self._last=(world.x(),world.y())
+    def _idle(self):self.canvas._interact_end()

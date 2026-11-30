@@ -20,6 +20,20 @@ from scene_rules import validate_scene
 from qt_renderer21 import CanvasRenderer
 from marking_catalog import CATALOG,primitives
 import scene_geometry as g
+import logging
+from platform_profile import MOBILE,exceeds_budget
+
+
+_budget_warned=set()
+
+
+def warn_mobile_budget(count):
+    """Informational only: flag frames a mobile port would have to LOD/cull."""
+    if not exceeds_budget(MOBILE,count):return
+    bucket=count//1000
+    if bucket in _budget_warned:return
+    _budget_warned.add(bucket)
+    logging.getLogger('airport_canvas.render').warning('frame has %d primitives (> %d mobile budget); enable LOD before porting',count,MOBILE.max_primitives_full)
 
 
 def live_demo():
@@ -42,13 +56,14 @@ def live_demo():
     scene.past.clear();return scene
 
 
-def build_frame(data,options,multicore=True):
-    scene=AirportScene(data)
+def build_frame(data,options,multicore=True,lod=0,view=None):
+    scene=AirportScene(data,share_data=True,validate=False)
     scene.multicore_enabled=multicore
     start=time.perf_counter()
     stand_designs={}
     generated=generated_markings(scene,stand_designs=stand_designs)
-    items=display_list(scene,*options,generated=generated,stand_designs=stand_designs)
+    items=display_list(scene,*options,generated=generated,stand_designs=stand_designs,lod=lod,view=view)
+    warn_mobile_budget(len(items))
     return items,generated,crossings(scene),(time.perf_counter()-start)*1000
 
 def build_audit(data,generated=None):return validate_scene(AirportScene(data),generated=generated)
@@ -231,6 +246,11 @@ class LiveEditor(EditorApp):
         self._fit_after_open=self.scene
 
     def refresh(self):
+        if (getattr(self,'_rendered_scene50',None) is self.scene
+                and self.__dict__.get('_generated_revision')==(self.scene,self.scene.revision)
+                and self._frame_key==self.current_frame_key()
+                and self._future is None and not self._pending_frame):
+            self.highlight_tool();self.update_inspector();self.update_title();self.redraw();return
         if getattr(self,'_rendered_scene50',None) is self.scene and (
                 self._large_scene50()
                 or any(a['kind']=='STAND' and a['props'].get('helicopter_stand')
@@ -265,12 +285,19 @@ class LiveEditor(EditorApp):
         self._pending_frame=True
         if self._render_after:self.after_cancel(self._render_after)
         self._render_after=self.after(16,self.start_frame)
+    def _frame_snapshot(self):
+        """Reuse one immutable snapshot while the document revision is unchanged."""
+        cached=getattr(self,'_frame_snapshot50',None)
+        if cached is None or cached[0] is not self.scene or cached[1]!=self.scene.revision:
+            cached=(self.scene,self.scene.revision,copy.deepcopy(self.scene.data))
+            self._frame_snapshot50=cached
+        return cached[2]
     def start_frame(self):
         self._render_after=None
         if self._future is not None:return
         key=self.current_frame_key();self._pending_frame=False;self._frame_key=key
         self.show_processing('frame','正在计算编辑预览')
-        self._future=self._executor.submit(build_frame,copy.deepcopy(self.scene.data),self.options(),getattr(self,'multicore_enabled',True))
+        self._future=self._executor.submit(build_frame,self._frame_snapshot(),self.options(),getattr(self,'multicore_enabled',True))
         self._poll_after=self.after(10,self.poll_frame)
     def poll_frame(self):
         self._poll_after=None
@@ -556,6 +583,58 @@ class LiveEditor(EditorApp):
                         d,station,q=g.project(branch['points'],p)
                         if d<max(6/self.zoom,m['width']/2):return d,mid,station,q
         return super().pick(p,paths_only)
+
+    def pointer(self,e):
+        super().pointer(e)
+        self.osnap_marker(e)
+
+    def osnap_marker(self,e):
+        """Rust osnap overlay (AutoCAD-style): reports candidates only.
+
+        Enabled with AC_RUST_OSNAP=1 or self.osnap_enabled=True. Draws on its own
+        tag so the legacy snap/commit flow is untouched.
+        """
+        if not getattr(self,'osnap_enabled',__import__('os').environ.get('AC_RUST_OSNAP')=='1'):return
+        self.canvas.delete('osnap')
+        try:
+            import json as _json,airport_core as _core
+            items=getattr(self,'render_items',None) or []
+            view=None
+            if self.__dict__.get('_world_mode21'):
+                r=self.canvas.q.sceneRect()
+                mx,my=r.width()*.25,r.height()*.25
+                view=(r.left()-mx,r.top()-my,r.right()+mx,r.bottom()+my)
+            key=(id(items),len(items),*((round(v) for v in view) if view else ()))
+            cache=getattr(self,'_osnap_cache',None)
+            if cache is None or cache[0]!=key:
+                lines=[]
+                for it in items:
+                    pts=it.get('points')
+                    if not pts or it.get('type') not in ('line','polygon'):continue
+                    if view is not None:
+                        xs=[q[0] for q in pts];ys=[q[1] for q in pts]
+                        if max(xs)<view[0] or min(xs)>view[2] or max(ys)<view[1] or min(ys)>view[3]:continue
+                    lines.append(pts)
+                cache=(key,_core.SnapEngine(_json.dumps({'lines':lines})));self._osnap_cache=cache
+            wx,wy=self.world(e.x,e.y)
+            hit=_json.loads(cache[1].query(wx,wy,max(.02,12/self.zoom)))
+            self._osnap_hit=hit
+            if not hit:return
+            x,y=self.screen([hit['x'],hit['y']])
+            self.canvas.create_oval(x-5,y-5,x+5,y+5,outline='#1f8a4c',width=2,tags='osnap')
+            self.canvas.create_text(x+10,y+12,anchor='w',fill='#14663a',tags='osnap',
+                                    text={'endpoint':'端点','intersection':'交点','midpoint':'中点','nearest':'最近点'}.get(hit['kind'],''))
+        except Exception:return
+
+    def snap_adjust(self,p):
+        """A click lands on the osnap point when the cursor is inside the pick radius.
+
+        Only the click path calls this; geometry is never rewritten in bulk.
+        """
+        hit=getattr(self,'_osnap_hit',None)
+        if not hit or not getattr(self,'osnap_enabled',__import__('os').environ.get('AC_RUST_OSNAP')=='1'):return p
+        q=[hit['x'],hit['y']]
+        return q if g.distance(p,q)<=max(.02,12/self.zoom) else p
 
     def click(self,e):
         self.apply_properties();super().click(e)

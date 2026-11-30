@@ -165,6 +165,7 @@ class EditorApp(BaseApp):
     def click(self,e):
         self.canvas.focus_set()
         p=self.world(e.x,e.y)
+        if hasattr(self,'snap_adjust'):p=self.snap_adjust(p)
         if self.mode=='JUNCTION':
             options=[j for j in crossings(self.scene) if self.can_edit_object(j['id']) and g.distance(j['point'],p)<max(30,16/self.zoom)]
             if options:self.select(min(options,key=lambda j:g.distance(j['point'],p))['id'])

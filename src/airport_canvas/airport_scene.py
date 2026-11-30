@@ -1,4 +1,4 @@
-"""Persistent airport scene, transactional edits and directed movement graph."""
+﻿"""Persistent airport scene, transactional edits and directed movement graph."""
 import copy
 from contextlib import contextmanager
 from datetime import date
@@ -23,8 +23,8 @@ def finite(v,name,low=None,positive=False):
     return float(v)
 
 class AirportScene:
-    def __init__(self,data=None):
-        self.data=copy.deepcopy(data) if data else dict(format='runway-generator-scene',version=1,
+    def __init__(self,data=None,share_data=False,validate=True):
+        self.data=(data if share_data else copy.deepcopy(data)) if data else dict(format='runway-generator-scene',version=1,
             meta=dict(name='未命名机场',units='m',crs='LOCAL_DESIGN',magnetic_declination=None,
                       design_date='2026-11-17',ruleset='MH5001-2021 / 修订案I-IV：部分实现'),
             scenario=dict(name='日间设计',date='2026-11-17',night=False,rvr=1000,
@@ -37,7 +37,22 @@ class AirportScene:
         self.data.setdefault('generated_overrides',{})
         self.revision=0
         self.on_commit=None
-        self.past=[];self.future=[];self._transaction_depth=0;self.validate_structure()
+        self.changed_oids=None
+        self.changed_rest=True
+        self.past=[];self.future=[];self._transaction_depth=0
+        if validate:self.validate_structure()
+
+    def _collect_changes(self,old):
+        """Return the object ids touched since ``old`` and whether other data changed."""
+        changed=set()
+        for section in ('assets','movements'):
+            before=old.get(section) or {};after=self.data.get(section) or {}
+            for oid,record in after.items():
+                if before.get(oid)!=record:changed.add(oid)
+            changed|=set(before)-set(after)
+        rest_before={k:v for k,v in old.items() if k not in ('assets','movements')}
+        rest_after={k:v for k,v in self.data.items() if k not in ('assets','movements')}
+        return changed,rest_before!=rest_after
 
     @property
     def assets(self): return self.data['assets']
@@ -248,10 +263,11 @@ class AirportScene:
             try:
                 yield
             except Exception:
-                self.data=old
+                self.data=old;self.changed_oids=None;self.changed_rest=True
                 raise
             if self.data!=old:
                 self.revision+=1
+                self.changed_oids=None;self.changed_rest=True
                 self.past.append((label,old))
                 self.past=self.past[-80:]
                 self.future.clear()
@@ -278,12 +294,14 @@ class AirportScene:
         except Exception:
             self.data=old
             self._route_cache=None;self._cross_cache=None
+            self.changed_oids=None;self.changed_rest=True
             raise
         finally:
             self._transaction_depth=0
             __import__('workspace20_18').invalidate_scene(self)
         if self.data!=old:
             self.revision+=1
+            self.changed_oids=None;self.changed_rest=True
             self.past.append((label,old));self.past=self.past[-80:];self.future.clear()
             if self.on_commit:self.on_commit(self)
 
@@ -316,11 +334,13 @@ class AirportScene:
     def undo(self):
         if not self.past:return False
         label,data=self.past.pop();self.future.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1
+        self.changed_oids=None;self.changed_rest=True
         if self.on_commit:self.on_commit(self)
         return True
     def redo(self):
         if not self.future:return False
         label,data=self.future.pop();self.past.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1
+        self.changed_oids=None;self.changed_rest=True
         if self.on_commit:self.on_commit(self)
         return True
 

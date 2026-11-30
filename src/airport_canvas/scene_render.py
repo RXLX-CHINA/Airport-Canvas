@@ -1,6 +1,7 @@
-"""Metre-based airport map compositor; pavement, shoulder and paint are separate."""
+﻿"""Metre-based airport map compositor; pavement, shoulder and paint are separate."""
 import html
 import math
+import copy
 from pathlib import Path
 import scene_geometry as g
 from pavement_geometry import corridor_parts,exclude_runways,crossings,fillets,turn_guides,offset,subtract_convex,shoulder_width
@@ -34,6 +35,17 @@ def bounds(scene,include_bitmaps=False):
     if not pts:return (-500,-300,500,600)
     return min(x for x,y in pts),min(y for x,y in pts),max(x for x,y in pts),max(y for x,y in pts)
 
+_RENDER_CACHE={}
+def _freeze(value):
+    if isinstance(value,dict):return tuple(sorted((str(k),_freeze(v)) for k,v in value.items()))
+    if isinstance(value,(list,tuple)):return tuple(_freeze(v) for v in value)
+    return value
+def clear_render_cache():
+    """Drop the incremental caches (used by tests and by cache-disabled runs)."""
+    _RENDER_CACHE.clear()
+def _cache_put(key,value,limit=3):
+    if len(_RENDER_CACHE)>=limit:_RENDER_CACHE.clear()
+    _RENDER_CACHE[key]=value
 def surface_geometry(scene):
     """Reuse the pavement snapshot across render, signs and audit passes."""
     key=(id(scene.data),scene.revision)
@@ -259,7 +271,33 @@ def runway_paint(a):
                 mark('TDZ_CODED',pos(station),t,width=sep,bars=(3,3,2,2,1,1)[i])
     return out
 
-def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None,chart_guides=False,*,stand_designs=None):
+def _ink_items(scene,surfaces,holds):
+    """Pavement-derived stripes/edges; cached on the pavement snapshot signature."""
+    from shoulders17 import bars as shoulder_stripes
+    from geometry11 import taxi_edges,runway_edges
+    multicore=bool(getattr(scene,'multicore_enabled',True))
+    holds_signature={str(k):(h.get('point'),h.get('tangent'),h.get('span'),h.get('half'),h.get('enhanced')) for k,h in holds.items()}
+    key=('ink',hash((_freeze(surfaces.get('pavement')),_freeze(surfaces.get('shoulders')),_freeze(holds_signature),multicore)))
+    cached=_RENDER_CACHE.get(key)
+    if cached is not None:return copy.deepcopy(cached)
+    if multicore and len(surfaces['pavement'])>=500:
+        from concurrent.futures import ThreadPoolExecutor
+        # All three GEOS passes read the same immutable surface snapshot.
+        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='pavement-edge') as workers:
+            shoulders_job=workers.submit(shoulder_stripes,scene,surfaces)
+            taxi_job=workers.submit(taxi_edges,scene,surfaces,holds)
+            runway_ink=runway_edges(scene,surfaces)
+            shoulder_ink=shoulders_job.result()
+            taxi_ink=taxi_job.result()
+    else:
+        shoulder_ink=shoulder_stripes(scene,surfaces)
+        taxi_ink=taxi_edges(scene,surfaces,holds)
+        runway_ink=runway_edges(scene,surfaces)
+    result=(shoulder_ink,taxi_ink,runway_ink)
+    _cache_put(key,copy.deepcopy(result))
+    return result
+
+def _base_items(scene,labels=False,facilities=True,protection=True,generated=None,chart_guides=False,stand_designs=None):
     from automatic_markings import generated_markings,holding_locations
     out=[];surfaces=surface_geometry(scene);runways=surfaces['runways'];junctions=crossings(scene)
     curves={mid:scene.movement_path(mid) for mid in scene.movements}
@@ -487,7 +525,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             for item in out[first:]:item['chart_taxi_owners']=tuple(j['assets'])
             if any(scene.assets.get(aid,{}).get('kind')=='RUNWAY' for aid in j['assets']):
                 for item in out[first:]:item['runway_junction_guide32']=True
-    if chart_guides:return [item for item in out if item.get('chart_taxi_owners')]
+    if chart_guides:return dict(guide=[item for item in out if item.get('chart_taxi_owners')],taxi_ink=[],runway_ink=[],road_paint=[],surfaces=surfaces,generated=generated,stand_designs=stand_designs)
     for aid,a in generated.items():
         if not facilities and a['props']['mark_type'] in ('HOLD_A','HOLD_B','TWY_ENHANCED','MANDATORY'):continue
         if a['props']['mark_type']=='TWY_ENHANCED':
@@ -528,21 +566,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             for i,item in enumerate(paint(scene,a)):
                 if i==0:clipped(a['id'],item['points'],white_paint)
                 else:out.append(item)
-    from shoulders17 import bars as shoulder_stripes
-    from geometry11 import taxi_edges,runway_edges
-    if getattr(scene,'multicore_enabled',True) and len(surfaces['pavement'])>=500:
-        from concurrent.futures import ThreadPoolExecutor
-        # All three GEOS passes read the same immutable surface snapshot.
-        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='pavement-edge') as workers:
-            shoulders_job=workers.submit(shoulder_stripes,scene,surfaces)
-            taxi_job=workers.submit(taxi_edges,scene,surfaces,holds)
-            runway_ink=runway_edges(scene,surfaces)
-            shoulder_ink=shoulders_job.result()
-            taxi_ink=taxi_job.result()
-    else:
-        shoulder_ink=shoulder_stripes(scene,surfaces)
-        taxi_ink=taxi_edges(scene,surfaces,holds)
-        runway_ink=runway_edges(scene,surfaces)
+    shoulder_ink,taxi_ink,runway_ink=_ink_items(scene,surfaces,holds)
     for aid,asset in scene.assets.items():
         props=asset['props']
         if asset['kind']=='APRON' and props.get('destination_code23')=='RUNUP':
@@ -550,6 +574,10 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             out.append(dict(type='line',oid=aid,points=points+[points[0]],
                             stroke=COLORS['marking'],width=.25,dash=[3,2]))
     out.extend(shoulder_ink)
+    return dict(guide=out,taxi_ink=taxi_ink,runway_ink=runway_ink,road_paint=road_paint(scene,stand_designs),surfaces=surfaces,generated=generated,stand_designs=stand_designs)
+
+def _post_process(scene,base,generated,labels,facilities,board_enlarged=None):
+    out=base['guide'];taxi_ink=base['taxi_ink'];runway_ink=base['runway_ink'];surfaces=base['surfaces']
     from stand_overlap9 import paint_boundaries,clip_merged_stand_lines
     from stand13 import merge_work_zone_outlines,clip_work_zones_at_stands
     markings={**{k:a for k,a in scene.assets.items() if a['kind']=='MARKING'},**generated}
@@ -565,7 +593,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     out.extend(runway_ink)
     from paint12 import interrupt as interrupt_paint
     from intersections17 import runway_priority
-    out.extend(road_paint(scene,stand_designs))
+    out.extend(base['road_paint'])
     out=__import__('roads11').separate_marks(scene,out,generated)
     from marks11 import finalize_items
     out=__import__('layout14').clip_apron_edges(scene,out,generated)
@@ -605,6 +633,38 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         opacity=style.get('opacity',1.)*parent.get('opacity',1.)
         if opacity>0:visible.append(dict(item,opacity=opacity) if opacity<1 else item)
     return visible
+
+def _detail(items,lod=0,view=None):
+    """Render-side LOD and viewport culling.
+
+    Returns a *subset* of the full frame: no geometry or style is altered, so a
+    culled/LOD frame is always pixel-consistent with the full one inside the
+    kept area. ``lod`` keeps polygons, thick lines and large labels only.
+    """
+    min_text,min_line={1:(1.5,0.2),2:(4.,2.)}.get(lod,(0.,0.))
+    box=tuple(view) if view is not None else None
+    out=[]
+    for item in items:
+        if min_line or min_text:
+            kind=item['type']
+            if kind=='text':
+                if float(item.get('size') or 0)<min_text:continue
+            elif kind=='line':
+                if float(item.get('width') or 0)<min_line:continue
+        if box is not None:
+            points=item.get('points')
+            if points:
+                xs=[q[0] for q in points];ys=[q[1] for q in points]
+                if max(xs)<box[0] or min(xs)>box[2] or max(ys)<box[1] or min(ys)>box[3]:continue
+        out.append(item)
+    return out
+
+
+def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None,chart_guides=False,*,stand_designs=None,lod=0,view=None):
+    base=_base_items(scene,labels,facilities,protection,generated,chart_guides,stand_designs)
+    if chart_guides:return base['guide']
+    items=_post_process(scene,base,base.get('generated',generated),labels,facilities,board_enlarged)
+    return _detail(items,lod,view) if (lod or view is not None) else items
 
 def draw_owner(item,generated):
     oid=item['oid']
