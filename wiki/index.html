@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Airport Canvas 机场绘图操作教程 —— 从第一条跑道到可交付的机场图。">
+<meta name="applicable-device" content="pc,mobile">
+<title>Airport Canvas 操作教程</title>
+<link rel="icon" href="assets/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="assets/img/app-icon.png">
+<link rel="apple-touch-icon" href="assets/img/app-icon.png">
+<link rel="stylesheet" href="css/wiki.css">
+</head>
+<body>
+
+<header class="wiki-topbar">
+  <button class="wiki-menu-btn" id="menuBtn" aria-label="打开目录">☰</button>
+  <a class="wiki-brand" href="#home">
+    <span class="wiki-brand__mark" aria-hidden="true">
+      <img src="assets/img/app-icon.png" alt="" width="36" height="36">
+    </span>
+    <span class="wiki-brand__text"><b>Airport Canvas</b><small>机场绘图操作教程</small></span>
+  </a>
+
+  <div class="wiki-search">
+    <div class="wiki-search__box">
+      <span class="wiki-search__icon" aria-hidden="true">🔍</span>
+      <input type="search" id="searchInput" placeholder="搜索教程内容，如「跑道」「等待点」「导出」…"
+             aria-label="搜索教程内容" autocomplete="off">
+      <span class="wiki-search__kbd">Ctrl + K</span>
+    </div>
+    <div class="search-results" id="searchResults" hidden></div>
+  </div>
+
+  <a class="wiki-topnav" href="https://rxlx-china.github.io/Airport-Canvas/" target="_blank" rel="noopener">项目门户 ↗</a>
+</header>
+
+<div class="wiki-body">
+  <aside class="wiki-sidebar" id="sidebar">
+    <nav id="sidebarNav" aria-label="教程目录"></nav>
+  </aside>
+
+  <main class="wiki-main">
+    <nav class="wiki-breadcrumb" id="breadcrumb" aria-label="面包屑"></nav>
+    <article class="wiki-article" id="article">
+      <p class="wiki-loading">正在加载教程…</p>
+    </article>
+    <div class="wiki-pager" id="pager"></div>
+  </main>
+
+  <aside class="wiki-toc" id="tocAside" aria-label="本页目录">
+    <p class="wiki-toc__title">本页目录</p>
+    <nav id="tocNav"></nav>
+  </aside>
+</div>
+
+<button class="wiki-toc-btn" id="tocBtn">📑 本页目录</button>
+<div class="wiki-overlay" id="overlay"></div>
+
+<dialog class="wiki-zoom" id="zoom">
+  <div class="wiki-zoom__inner">
+    <button class="wiki-zoom__close" id="zoomClose" aria-label="关闭">×</button>
+    <img id="zoomImg" alt="">
+  </div>
+</dialog>
+
+<footer class="wiki-footer">
+  <p>Airport Canvas 操作教程 · Ver 1.3 · 由 <a href="https://rxlx-china.github.io/Airport-Canvas/Airport-Canvas-1.2-Tutorial.html" target="_blank" rel="noopener">原始图文教程</a> 自动拆分生成</p>
+  <p>作者 刃下狼血 · <a href="https://github.com/RXLX-CHINA/Airport-Canvas" target="_blank" rel="noopener">GitHub</a> · 模拟航图仅供学习，请勿用于实际导航</p>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="js/search.js"></script>
+<script src="js/wiki.js"></script>
+</body>
+</html>
