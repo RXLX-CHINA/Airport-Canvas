@@ -37,15 +37,21 @@ def render_apron(asset,spec):
         return out
     polygon(pts,RED if shape=='apron_bridge' else WHITE,[1,1] if shape=='apron_temp' else None)
     if shape=='apron_bridge':
-        center=[sum(q[k] for q in pts)/len(pts)+u[k]*p.get('home_dx',0)+v[k]*p.get('home_dy',0) for k in (0,1)]
+        center=p.get('home_center')
+        if center is None:
+            from geometry11 import polygon as geometry_polygon
+            centroid=geometry_polygon(pts).centroid
+            center=[value+u[k]*p.get('home_dx',0)+v[k]*p.get('home_dy',0)
+                    for k,value in enumerate((centroid.x,centroid.y))]
         diameter=p.get('home_diameter',3)
         home=[[center[0]+diameter/2*math.cos(i*math.pi/48),center[1]+diameter/2*math.sin(i*math.pi/48)] for i in range(96)]
         from marking_standards import outside_segments
         for segment in hatch_segments(pts,p.get('spacing',2)+lw,45):
             for clipped,_ in outside_segments(segment,[home] if p.get('show_home',False) else [],lw/2):line(clipped,RED)
         if p.get('show_home',False):
-            if p.get('home_white19',False):out.append(dict(type='polygon',oid=oid,points=home,fill=WHITE,stroke=None))
+            if p.get('home_white19',False):out.append(dict(type='polygon',oid=oid,points=home,fill=WHITE,stroke=None,bridge_home=True))
             circle(center,diameter)
+            out[-1]['bridge_home']=True
     else:
         if shape=='apron_transfer':
             for segment in hatch_segments(pts,p.get('row_spacing',2),angle):

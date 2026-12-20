@@ -28,6 +28,51 @@ class Editor20(Editor19):
         super().__init__(scene)
         menu=self.nametowidget(self.cget('menu'));tools=tk.Menu(menu,tearoff=False);menu.add_cascade(label='机场修正',menu=tools);tools.add_command(label='统一 NO ENTRY 尺寸／检查最窄处',command=self.no_entry_dialog20)
         tools.add_command(label='统一跑道编号强制指令标识',command=self.standardize_mandatory20)
+        tools.add_command(label='去除强制性指令标识和增强型中线',command=self.remove_runway_instruction_markings20)
+        tools.add_command(label='全局滑行道拓宽',command=self.junction_widening_dialog)
+
+    def junction_widening_dialog(self):
+        from pavement_geometry import DEFAULT_MIN_WIDEN_TAPER
+        scene=self.scene
+        settings=scene.data['meta'].get('junction_widening',{})
+        window=tk.Toplevel(self)
+        window.title('全局滑行道拓宽')
+        body=ttk.Frame(window,padding=16)
+        body.pack(fill='both',expand=True)
+        enabled=tk.BooleanVar(value=settings.get('enabled',True))
+        ttk.Checkbutton(body,text='启用交汇处拓宽',variable=enabled).pack(anchor='w')
+        fields={}
+        for key,label,default in (
+                ('scale','自动拓宽宽度倍率（%）',100.),
+                ('preferred','首选渐变长度（米，0 为自动）',0.),
+                ('minimum','最小渐变长度（米）',DEFAULT_MIN_WIDEN_TAPER)):
+            row=ttk.Frame(body)
+            row.pack(fill='x',pady=4)
+            ttk.Label(row,text=label).pack(side='left')
+            fields[key]=tk.StringVar(value=f'{settings.get(key,default):g}')
+            ttk.Entry(row,width=10,textvariable=fields[key]).pack(side='right')
+        error=ttk.Label(body,text='')
+        error.pack(fill='x')
+
+        def apply():
+            if self.scene is not scene:
+                window.destroy()
+                return
+            try:
+                values={key:float(field.get()) for key,field in fields.items()}
+                if (not all(math.isfinite(value) and value>=0 for value in values.values())
+                        or values['minimum']<=0):
+                    raise ValueError
+            except ValueError:
+                error.configure(text='请输入有效数值，最小渐变长度必须大于零。')
+                return
+            with scene.transaction('设置全局滑行道拓宽'):
+                scene.data['meta']['junction_widening']=dict(values,enabled=enabled.get())
+            window.destroy()
+            self.refresh()
+
+        ttk.Button(body,text='应用',command=apply).pack(anchor='e',pady=(8,0))
+
     def update_title(self):super().update_title();self.title(self.title().replace('19.0','20.18'))
     def tree_select(self,e=None):
         if len(self.__dict__.get('selected_ids',set()))>1 and set(self.tree.selection())==self.selected_ids:return
@@ -83,6 +128,7 @@ class Editor20(Editor19):
         mandatory=ttk.Button(self.tool_buttons['SELECT'].master,image=photo,command=self.standardize_mandatory20)
         mandatory.q.setAccessibleName('统一跑道号强制性标识')
         mandatory.pack(side='left',padx=2)
+        self.action_buttons11.update(NO_ENTRY=self.no_entry_button,MANDATORY=mandatory)
         self.tip11(mandatory,'统一跑道编号强制指令标识的尺寸和位置')
     def clear_previews20(self):
         self._world_preview20=[];self._last_pointer20=None;self._last_event20=None
@@ -94,12 +140,14 @@ class Editor20(Editor19):
         self._bridge_drag20_6=None;self._bridge_handle20_6=None
         self.clear_previews20();self._entry_drag20=None;self._entry_handle20=None
         result=super().set_mode(mode)
-        if mode in ('TRUNCATE20_18','APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23'):
+        if mode in ('TRUNCATE20_18','APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23','APRON_DEICE_POLY'):
             self._draft11=None
             self.update_inspector()
             if mode=='TRUNCATE20_18':
                 end='右端' if self.__dict__.get('_truncate_right21_2') else '左端'
                 self.status.set(f'末端截断：左键确认删除{end}，右键／Esc取消')
+            elif mode in __import__('workspace20_18').SPECIAL_APRONS:
+                self.status.set('逐点绘制机坪边界，按 Enter 完成。')
             else:
                 self.status.set('机坪绘制：选择两个对角点，右键取消')
         return result
@@ -130,10 +178,6 @@ class Editor20(Editor19):
     def preview19(self,q):
         self._last_pointer20=list(q)
         if not self.preview_enabled.get():self.canvas.delete('preview19');self._world_preview20=[];self.draw_world_preview20();return
-        if self._custom19=='PIER19' and self._anchor19:
-            aid,index,station=self._anchor19;a=self.scene.assets[aid];p,z,u,n=__import__('terminal19').frame(a,index)
-            if sum((q[k]-p[k])*n[k] for k in (0,1))<=0:
-                self.canvas.delete('preview19');self.canvas.create_line(*self.screen(g.at([p,z],station)[0]),*self.screen(q),fill='#c93952',width=3,dash=(4,3),tags='preview19');self.status.set('指廊必须向主体外侧挤出');return
         if self._custom19 in ('TERMINAL19','OTHER_BUILDING19') and self.values19['shape']!='CUSTOM':
             try:
                 if not all(math.isfinite(float(self.values19[k])) and float(self.values19[k])>0 for k in ('width','depth')):raise ValueError()
@@ -141,7 +185,7 @@ class Editor20(Editor19):
         if self._custom19!='ENHANCED19':return super().preview19(q)
         now=time.monotonic()
         if now-self._preview_clock20<.03:return
-        self._preview_clock20=now;hit=guidance20.snap(self.scene,q,12/max(.001,self.zoom));self._world_preview20=[];self.canvas.delete('preview19')
+        self._preview_clock20=now;hit=guidance20.snap(self.scene,q,12/max(.001,self.zoom),visible=self.can_edit_object);self._world_preview20=[];self.canvas.delete('preview19')
         if hit:
             _,source,s,p=hit;a=guidance20.routes(self.scene)[source]
             try:
@@ -192,10 +236,19 @@ class Editor20(Editor19):
                 props=m if m else a['props']
                 self.property_field(self.section('快速脱离道标记'),'hide_entry_markings43',
                                     '关闭进入道面标记',props.get('hide_entry_markings43',False),'bool')
-            if source(self.scene,self.selection):
+            if a and a['props'].get('rapid_drawn_axis56'):
+                page=self.section('快速脱离道几何')
+                for key,label in (('reverse_join_radius','滑行道侧反向引导线半径（m，0 为自动）'),
+                                  ('reverse_surface_radius','滑行道侧反向道面半径（m，0 跟随引导线）')):
+                    self.property_field(page,key,label,a['props'].get(key,0.),'float')
+            state=source(self.scene,self.selection)
+            if state:
                 page=self.section('快速脱离道几何')
                 ttk.Button(page,text='两端半径与直线段…',command=lambda:open_dialog(self)).grid(
                     row=0,column=0,columnspan=2,sticky='ew',pady=4)
+            elif a and a['props'].get('rapid_drawn_axis56'):
+                ttk.Label(self.section('快速脱离道几何'),text='将两端接到跑道和接收滑行道中线后可拟合。',
+                          wraplength=245).grid(row=3,column=0,columnspan=2,sticky='w')
             if a and a['kind']=='APRON':
                 import signs21_2
                 self.property_field(self.section('机坪用途'),'destination_code23','目的地牌面',signs21_2.apron_name(a),'text',signs21_2.DESTINATIONS)
@@ -220,7 +273,7 @@ class Editor20(Editor19):
                 ttk.Button(self.section('廊桥吸附'),text='整套机位对准最近廊桥',command=self.align_bridge20_5).grid(row=__import__('property_rows').next_row(self.section('廊桥吸附')),column=0,columnspan=2,sticky='ew',pady=3)
                 sec=self.section('入口中线连接点');ttk.Label(sec,text='橙色圆点沿绑定中线滑动，停止端保持原位；蓝色点继续编辑分支形状。',wraplength=260).grid(row=__import__('property_rows').next_row(sec),column=0,columnspan=2,sticky='w')
                 if a['props'].get('hangar19'):
-                    self.hide_field11('lead_type');self.property_field(self.section('机库引入线'),'lead_type','引入线构型',a['props'].get('lead_type','A'),'radio',list('ABCD'))
+                    self.hide_field11('lead_type');self.property_field(self.section('机库引入线'),'lead_type','引入线构型',a['props'].get('lead_type','A'),'radio',['A','B','C','D','ICAO'])
         finally:self._inspector_busy=False
         self.bind_route_type40()
         current=__import__('segment_property20_16').target(self)
@@ -282,6 +335,7 @@ class Editor20(Editor19):
                 cache=self._rapid_f6_paths=(self.render_items,rapid_f6_guides(self.render_items))
             rapid_paths=cache[1]
             for oid,paths in rapid_paths.items():
+                if not self.can_edit_object(oid):continue
                 owner=model.axis(self.scene,oid)
                 movement=self.scene.movements.get(oid,{})
                 for path in paths:
@@ -308,9 +362,10 @@ class Editor20(Editor19):
                 if not key.startswith('G20-') and 'guidance_owner20' not in route['props']:continue
                 owner_id=route['props'].get('guidance_owner20')
                 owner=self.scene.assets.get(owner_id) or model.axis(self.scene,owner_id)
-                if not owner:continue
+                if not owner or not self.can_edit_object(owner_id):continue
                 station=g.project(owner['points'],route['points'][0])[1];name=segments18.piece_at(owner,station)['name'];color=color_name(name);self.canvas.create_line(*[v for q in route['points'] for v in self.screen(q)],fill=color,width=3,tags='movement_names20')
             for mid,m in self.scene.movements.items():
+                if not self.can_edit_object(mid):continue
                 a=model.axis(self.scene,mid)
                 if not a:
                     if mid in rapid_paths or m.get('legacy_attachment') or not m.get('guide_visible',True):continue
@@ -348,6 +403,8 @@ class Editor20(Editor19):
                 q,u=g.at(a['points'],part['hi']*L);v=[-u[1],u[0]];points=[[q[k]+sign*half*v[k] for k in (0,1)] for sign in (-1,1)]
                 self.canvas.create_line(*[value for p in points for value in self.screen(p)],fill='#7b507f',width=1,dash=(3,3),tags='segment_cuts20_14')
     def finish_draw(self):
+        from workspace20_18 import SPECIAL_APRONS,finish_special_apron
+        if self.mode in SPECIAL_APRONS:return finish_special_apron(self)
         if self.mode=='SPLIT7':
             if self.route17.pending:self.commit_route17()
             return
@@ -425,7 +482,7 @@ class Editor20(Editor19):
         if not a or a['kind']!='STAND' or not a['props'].get('has_bridge'):return
         q=__import__('terminal19').stand_home(self.scene,a);x,y=self.screen(q);self._bridge_handle20_6=(x,y,a['id'])
         self.canvas.create_oval(x-8,y-8,x+8,y+8,fill='#b7f0d5',outline='#16724c',width=2,tags='bridge_handle20_6')
-        self.canvas.create_text(x+12,y+14,text=tr('廊桥回位点 · 固定入口旋转'),anchor='nw',fill='#16724c',tags='bridge_handle20_6')
+        self.canvas.create_text(x+12,y+14,text=tr('拖动回位点 · Shift 调整整套机位'),anchor='nw',fill='#16724c',tags='bridge_handle20_6')
     def draw_connection_overlay20_4(self):
         c=self.canvas;c.delete('connection_edit20_4')
         if self.mode=='CONNECT' and self.preview_enabled.get():
@@ -443,7 +500,7 @@ class Editor20(Editor19):
                 x,y=self.screen(q);c.create_line(*self.screen(end),x,y,fill='#ba4688',dash=(4,3),tags='connection_edit20_4');c.create_rectangle(x-5,y-5,x+5,y+5,fill='#ffdbef',outline='#a83b79',width=2,tags='connection_edit20_4')
         c.tag_raise('connection_edit20_4')
     def pointer(self,e):
-        if self.mode in ('TRUNCATE20_18','APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23'):return __import__('workspace20_18').preview(self,e)
+        if self.mode in ('TRUNCATE20_18','APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23','APRON_DEICE_POLY'):return __import__('workspace20_18').preview(self,e)
         __import__('view_overlay20_9').status(self,e)
         if not self._pan11:self._last_event20=(self.world(e.x,e.y),getattr(e,'state',0))
         result=super().pointer(e)
@@ -505,11 +562,13 @@ class Editor20(Editor19):
     def draw_view_badge18(self):
         c=self.canvas
         c.delete('view_mode18')
-        if getattr(getattr(self,'view_tools21_2',None),'active',False):
+        if getattr(self,'sketch_active',False):
+            text='显示模式：道面线稿 · F9'
+        elif getattr(getattr(self,'view_tools21_2',None),'active',False):
             text='目的地与方向标识与标记牌编辑模式·F5'
         else:
             text='显示模式：彩色分段 · F6' if self._color17 else '显示模式：普通机场图'
-        item=c.create_text(max(24,c.winfo_width()-16),20,text=tr(text),anchor='ne',fill='#d6e7f3' if getattr(self,'_dark_mode24',False) else '#173446',
+        item=c.create_text(max(24,c.winfo_width()-16),20+getattr(c,'ruler_margin',0),text=tr(text),anchor='ne',fill='#d6e7f3' if getattr(self,'_dark_mode24',False) else '#173446',
                            font=('Microsoft YaHei',10,'bold'),tags='view_mode18')
         box=c.bbox(item)
         if box:
@@ -523,10 +582,10 @@ class Editor20(Editor19):
                 cache=self._runway_guide_pick32=(items,[item for item in items if item.get('runway_junction_guide32')
                                                        and not item.get('black_underlay')])
             hits=[(distance,item['oid'],station,q) for item in cache[1]
-                  for distance,station,q in [g.project(item['points'],p)] if distance<=5/max(.001,self.zoom)]
+                  for distance,station,q in [g.project(item['points'],p)] if self.can_edit_object(item['oid']) and distance<=5/max(.001,self.zoom)]
             if hits:return min(hits,key=lambda hit:hit[0])
         picked=super().pick(p,paths_only)
-        if paths_only or self.mode not in ('SELECT','NODES'):return picked
+        if paths_only or self.mode!='NODES':return picked
         obj=(self.scene.assets.get(picked[1]) or self.auto_assets.get(picked[1])) if picked else None
         if obj and (obj['kind']=='STAND' or self.scene.assets.get(obj.get('owner'),{}).get('kind')=='STAND'):
             hit=model.snap(self.scene,p,2/max(.001,self.zoom))
@@ -555,7 +614,7 @@ class Editor20(Editor19):
         vertices=remote_exit_vertices(stand,self.scene)
         hit=None
         if index==len(vertices)-1:
-            hit=remote_exit_hit(self.scene,point,10/max(.001,self.zoom))
+            hit=remote_exit_hit(self.scene,point,10/max(.001,self.zoom),visible=self.can_edit_object)
             if hit:point=hit[3]
         else:
             props=stand['props']
@@ -567,10 +626,75 @@ class Editor20(Editor19):
         props.update(drawn_remote_exit_props(stand,vertices,hit))
         return dict(stand,props=props)
 
+    def edge_node_target(self,x,y):
+        from node_interaction20_8 import edge_insertion
+        from polygon_edit20_7 import eligible
+        from curve_model import editable_vertices,evaluate
+        asset=self.scene.assets.get(self.selection)
+        if not asset:return
+        point=self.world(x,y)
+        tolerance=10/max(.001,self.zoom)
+        if self._lead_edit13 and asset['kind']=='STAND':
+            from stand13 import design,frame,part_nodes
+            origin,u,v=frame(asset)
+            local=[sum((point[k]-origin[k])*axis[k] for k in (0,1)) for axis in (u,v)]
+            hits=[]
+            for part in design(asset,self.scene)['paths']:
+                key=part['key']
+                nodes=part_nodes(asset,key,self.scene)
+                if len(nodes)>1:
+                    path=evaluate(nodes)
+                    distance,station,q=g.project(path,local)
+                    if 1e-5<station<g.length(path)-1e-5:hits.append((distance,key,station,nodes,q))
+            if hits:
+                distance,key,station,nodes,q=min(hits)
+                if distance<=tolerance:
+                    world=[origin[k]+q[0]*u[k]+q[1]*v[k] for k in (0,1)]
+                    return world,asset,'curve',(key,station,nodes)
+            return
+        closed=eligible(asset)
+        is_path=self.line_asset12(asset) or asset['kind'] in ('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE','ROAD')
+        if closed or is_path:
+            points=asset['points'] if closed else editable_vertices(asset)
+            hit=edge_insertion(points,point,tolerance,closed)
+            if hit:return hit[1],asset,'polygon' if closed else 'path',(points,hit[0])
+
+    def insert_edge_node(self,event):
+        from polygon_edit20_7 import checked,building_collisions
+        from curve_model import rebuild_rounded,split_curve_nodes
+        from stand13 import save_nodes
+        try:
+            hit=self.edge_node_target(event.x,event.y)
+            if not hit:return 'break'
+            q,asset,kind,data=hit
+            if kind=='curve':
+                key,station,nodes=data
+                left,right=split_curve_nodes(nodes,station)
+                left[-1]['outgoing']=right[0]['outgoing']
+                save_nodes(self.scene,asset['id'],key,left+right[1:])
+            else:
+                source,index=data
+                points=list(source)
+                points.insert(index,q)
+                if kind=='polygon':
+                    checked(points)
+                    with self.scene.transaction('Insert polygon node'):
+                        asset['points']=points
+                        building_collisions(self.scene,{asset['id']})
+                else:
+                    radii={str(int(key)+(int(key)>=index)):value
+                           for key,value in asset['props'].get('corner_radii',{}).items()}
+                    rebuild_rounded(self.scene,asset['id'],points,radii=radii)
+                    self.vertex_index=index
+            self.refresh()
+        except ValueError as exc:self.status.set(str(exc))
+        return 'break'
+
     def click(self,e):
         if self.mode=='TRUNCATE20_18':return __import__('workspace20_18').cut(self,e,self.__dict__.get('_truncate_right21_2',False))
-        if self.mode in ('APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23'):return __import__('workspace20_18').apron_click(self,e)
+        if self.mode in ('APRON_RECT20_18','APRON_TRAP20_18','APRON_CARGO23','APRON_RUNUP23','APRON_DEICE_POLY'):return __import__('workspace20_18').apron_click(self,e)
         if self._space11:return super().click(e)
+        if self.mode=='NODES' and getattr(e,'state',0)&8:return self.insert_edge_node(e)
         if self.mode=='NODES' and not self._color17:
             for x,y,aid,index in reversed(getattr(self,'_remote_exit_handles',())):
                 if math.hypot(e.x-x,e.y-y)<=9:
@@ -591,7 +715,7 @@ class Editor20(Editor19):
             if self._color17:oid=self.pick_f6_connection20_2(e) or oid
             if oid:
                 oid=__import__('transform11').owner(self.scene,oid,self.auto_assets)
-                unit=__import__('branch_selection20_15').chain(self.scene,oid)
+                unit={key for key in __import__('branch_selection20_15').chain(self.scene,oid) if self.can_edit_object(key)}
                 current=set(self.selected_ids) if self.selected_ids else ({self.selection} if self.selection else set())
                 chosen=current-unit if unit<=current else current|unit
                 order=[aid for aid in getattr(self,"_boolean_order",[self.selection]) if aid in chosen]
@@ -604,7 +728,7 @@ class Editor20(Editor19):
             if __import__('polygon_edit20_7').eligible(a):self.select(a['id']);self.redraw();return
         h=self.__dict__.get('_bridge_handle20_6')
         if h and self.mode in ('SELECT','NODES') and math.hypot(e.x-h[0],e.y-h[1])<=11:
-            self._bridge_drag20_6=dict(aid=h[2],target=None,bid=None);self._marquee12=None;return
+            self._bridge_drag20_6=dict(aid=h[2],target=None,bid=None,home_only=not bool(getattr(e,'state',0)&1));self._marquee12=None;return
         if self.__dict__.get('_entry_handle20') and self.mode in ('SELECT','NODES'):
             x,y,aid=self._entry_handle20
             if math.hypot(e.x-x,e.y-y)<=11:self._entry_drag20=dict(aid=aid,original=copy.deepcopy(self.scene.assets[aid]),candidate=None);self._marquee12=None;return
@@ -620,7 +744,7 @@ class Editor20(Editor19):
                         if g.distance(p,q)<=10/max(.001,self.zoom):
                             self._marquee12=None;self._drag10=dict(data=copy.deepcopy(self.scene.data),index=index,kind='control',selection=self.selection,branch=self._branch);return
             oid=__import__('connection20_2').pick_axis(self.scene,p,max(.05,8/max(.001,self.zoom)))
-            if oid in self.scene.movements and not getattr(e,'state',0)&4:
+            if oid in self.scene.movements and self.can_edit_object(oid) and not getattr(e,'state',0)&4:
                 self._logical_station18=g.project(self.scene.movement_path(oid),p)[1]
                 self._active_piece18=(oid,__import__('segments18').piece_at(__import__('segments18').route(self.scene,oid),self._logical_station18)['id'])
                 self._marquee12=None;self.select(oid);self.redraw();self.status.set('已选中独立连接道：拖动端点调整交汇位置，拖动控制柄调整曲线；右侧修改编号或切换直线。');return
@@ -631,7 +755,7 @@ class Editor20(Editor19):
                 if self.mode!='SELECT':self.set_mode('SELECT')
                 self.select(oid);self.redraw();self.status.set('已选择连接道，可在右侧修改独立编号或名称');return
         if self._custom19=='ENHANCED19':
-            hit=guidance20.snap(self.scene,self.world(e.x,e.y),12/max(.001,self.zoom))
+            hit=guidance20.snap(self.scene,self.world(e.x,e.y),12/max(.001,self.zoom),visible=self.can_edit_object)
             if not hit:self.status.set('请点击可见的直线或转弯引导中线');return
             try:self.selection=guidance20.select(self.scene,hit,float(self.values19['enhanced_length']),self.values19['enhanced_direction']);self.set_mode('SELECT');self.refresh()
             except ValueError as exc:self.status.set(str(exc))
@@ -640,7 +764,7 @@ class Editor20(Editor19):
             x,y,aid=self._entry_handle20
             if math.hypot(e.x-x,e.y-y)<=11:self._entry_drag20=dict(aid=aid,original=copy.deepcopy(self.scene.assets[aid]),candidate=None);self._marquee12=None;return
         if self.mode=='STAND' and not self.points:
-            hit=model.snap(self.scene,self.world(e.x,e.y),12/max(.001,self.zoom))
+            hit=model.snap(self.scene,self.world(e.x,e.y),12/max(.001,self.zoom),visible=self.can_edit_object)
             if hit and hit[1] in self.scene.movements:self._stand_start11=hit;self.points=[hit[3]];self.redraw();return
         return super().click(e)
     def pick_f6_connection20_2(self,e):
@@ -650,8 +774,9 @@ class Editor20(Editor19):
                 for tag in c.gettags(item):
                     if tag.startswith('f6_owner20_2:'):
                         oid=tag.split(':',1)[1]
-                        if oid in self.scene.movements:return oid
-        return __import__('connection20_2').pick_axis(self.scene,self.world(e.x,e.y),max(.05,10/max(.001,self.zoom)))
+                        if oid in self.scene.movements and self.can_edit_object(oid):return oid
+        oid=__import__('connection20_2').pick_axis(self.scene,self.world(e.x,e.y),max(.05,10/max(.001,self.zoom)))
+        return oid if oid and self.can_edit_object(oid) else None
     def set_connection_shape20_2(self,geometry):
         if self.selection not in self.scene.movements:return
         try:self.scene.update_movement(self.selection,geometry=geometry);self.refresh();self.status.set('连接线已改为'+('直线' if geometry=='STRAIGHT' else '曲线'))
@@ -679,13 +804,19 @@ class Editor20(Editor19):
         polygon_drag=self.__dict__.get('_polygon_drag20_7')
         if polygon_drag:
             d=polygon_drag;q=self.world(e.x,e.y)
-            q,hit=__import__('node_interaction20_8').resolve(self.scene,q,d['points'][d['index']],bool(getattr(e,'state',0)&1),max(.25,12/max(.001,self.__dict__.get('zoom',4))),d['aid'])
+            q,hit=__import__('node_interaction20_8').resolve(self.scene,q,d['points'][d['index']],bool(getattr(e,'state',0)&1),max(.25,12/max(.001,self.__dict__.get('zoom',4))),d['aid'],visible=self.can_edit_object)
             points=copy.deepcopy(d['points']);points[d['index']]=q
             try:__import__('polygon_edit20_7').checked(points);d['candidate']=q;color='#008da8'
             except ValueError:d['candidate']=None;color='#d52c3a'
             self.canvas.delete('polygon_preview20_7');self.canvas.create_line(*[v for p in points+[points[0]] for v in self.screen(p)],fill=color,width=3,tags='polygon_preview20_7');return
         d=self.__dict__.get('_bridge_drag20_6')
         if d:
+            if d.get('home_only'):
+                d['target']=self.world(e.x,e.y)
+                x,y=self.screen(d['target'])
+                self.canvas.delete('bridge_handle_preview20_6')
+                self.canvas.create_oval(x-9,y-9,x+9,y+9,outline='#008da8',width=3,tags='bridge_handle_preview20_6')
+                return
             module=__import__('bridge_handle20_6');a=self.scene.assets[d['aid']]
             try:
                 q,bid=module.target(self.scene,a,self.world(e.x,e.y),max(2,18/max(.001,self.zoom)),bool(getattr(e,'state',0)&1));candidate=module.preview(self.scene,d['aid'],q)
@@ -697,7 +828,7 @@ class Editor20(Editor19):
         if self._entry_drag20:
             d=self._entry_drag20;a=copy.deepcopy(d['original']);parent=model.axis(self.scene,a['props'].get('entry_asset'));q=self.world(e.x,e.y)
             if not parent:return
-            hit=model.snap(self.scene,q,max(.25,12/max(.001,self.__dict__.get('zoom',4))))
+            hit=model.snap(self.scene,q,max(.25,12/max(.001,self.__dict__.get('zoom',4))),visible=self.can_edit_object)
             if hit:parent=model.axis(self.scene,hit[1])
             if getattr(e,'state',0)&1:
                 if hit:q=g.project(parent['points'],a['points'][-1])[2]
@@ -735,7 +866,16 @@ class Editor20(Editor19):
             self._bridge_drag20_6=None;self.canvas.delete('bridge_handle_preview20_6')
             if d['target'] is not None:
                 try:
-                    with self.scene.transaction('固定入口调整廊桥机位'):__import__('bridge_handle20_6').apply(self.scene,d['aid'],d['target'],d['bid'])
+                    if d.get('home_only'):
+                        from stand11 import frame
+                        asset=self.scene.assets[d['aid']]
+                        _,u,v=frame(asset)
+                        delta=[q-p for q,p in zip(d['target'],asset['points'][-1])]
+                        position=[sum(x*y for x,y in zip(delta,axis)) for axis in (u,v)]
+                        self.scene.update_asset(d['aid'],props=dict(bridge_home_local=position,bridge_bound19=False))
+                    else:
+                        with self.scene.transaction('固定入口调整廊桥机位'):
+                            __import__('bridge_handle20_6').apply(self.scene,d['aid'],d['target'],d['bid'])
                     self.refresh()
                 except ValueError as exc:self.status.set(str(exc))
             return
@@ -755,6 +895,18 @@ class Editor20(Editor19):
     def pan_move(self,e):
         __import__('view_overlay20_9').status(self,e)
         result=super().pan_move(e);__import__('view_overlay20_9').status(self);return result
+    def remove_runway_instruction_markings20(self):
+        from automatic_markings import remove_runway_instruction_markings
+        from qt_core21 import W
+        title=tr('去除强制性指令标识和增强型中线')
+        buttons=W.QMessageBox.StandardButton
+        if W.QMessageBox.question(self.q,title,tr('去除手绘标识并停止自动生成？可用撤销恢复。'),
+                                  buttons.Yes|buttons.No,buttons.No)!=buttons.Yes:
+            return
+        remove_runway_instruction_markings(self.scene)
+        self.refresh()
+        self.status.set(tr('已去除强制性指令标识和增强型中线。'))
+
     def standardize_mandatory20(self):
         from automatic_markings import standardize_runway_mandatory
         with self.processing('正在按道面净宽统一跑道编号标识'):

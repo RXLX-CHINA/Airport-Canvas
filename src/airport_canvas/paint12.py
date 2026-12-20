@@ -40,15 +40,17 @@ def interrupt(scene,items,generated):
             mask_cache[half]=(shapes,STRtree(shapes))
         shapes,tree=mask_cache[half]
         return [(masks[int(i)][0],shapes[int(i)]) for i in tree.query(line,predicate='intersects')]
-    guides={'LEAD_IN','LEAD_OUT','AUX_LEAD','TURN_PAD_GUIDE','TWY_CENTER','TWY_ENHANCED','ALIGNMENT'}
+    guides={'LEAD_IN','LEAD_OUT','AUX_LEAD','ICAO_AUX_LEAD','TURN_PAD_GUIDE','TWY_CENTER','TWY_ENHANCED','ALIGNMENT'}
     for item in items:
         a=marks.get(item.get('oid'));key=a['props']['mark_type'] if a else '';owner=(a.get('owner') or a['props'].get('label_asset')) if a else item.get('oid')
         if (permanently_closed(scene,owner) and key not in ('CLOSED_RWY','CLOSED_TWY','NO_ENTRY')
                 and (a or {}).get('props',{}).get('sign_role23')!='NO_ENTRY_BOARD'):
             if a or item.get('stroke') or item.get('fill') in (YELLOW,WHITE):continue
         if item['type']!='line' or len(item['points'])<2:out.append(item);continue
+        yellow_guide=item.get('stroke')==YELLOW and (not key or key in guides)
+        if not yellow_guide and key!='RWY_CENTER':out.append(item);continue
         line=LineString(item['points']);cut=[]
-        if item.get('stroke')==YELLOW and (not key or key in guides):
+        if yellow_guide:
             half=item.get('width',.15)/2
             for oid,expanded in nearby(line,half):
                 if oid==item.get('oid'):continue

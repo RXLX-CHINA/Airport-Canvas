@@ -1,9 +1,13 @@
-"""Metre-based airport map compositor; pavement, shoulder and paint are separate."""
+﻿"""Metre-based airport map compositor; pavement, shoulder and paint are separate."""
 import html
 import math
+import copy
+import geometry11 as _geometry11  # puts the bundled GEOS wheels on sys.path first
+import numpy as _np
+import shapely as _shapely
 from pathlib import Path
 import scene_geometry as g
-from pavement_geometry import corridor,exclude_runways,crossings,fillets,turn_guides,offset,subtract_convex,shoulder_width
+from pavement_geometry import corridor_parts,exclude_runways,crossings,fillets,turn_guides,offset,subtract_convex,shoulder_width,rapid_runway_fillets
 from marking_catalog import primitives,CATALOG,hatch_segments
 from scene_rules import holding_plan
 from common import check_size
@@ -34,15 +38,34 @@ def bounds(scene,include_bitmaps=False):
     if not pts:return (-500,-300,500,600)
     return min(x for x,y in pts),min(y for x,y in pts),max(x for x,y in pts),max(y for x,y in pts)
 
+_RENDER_CACHE={}
+def _freeze(value):
+    if isinstance(value,dict):return tuple(sorted((str(k),_freeze(v)) for k,v in value.items()))
+    if isinstance(value,(list,tuple)):return tuple(_freeze(v) for v in value)
+    return value
+def clear_render_cache():
+    """Drop the incremental caches (used by tests and by cache-disabled runs)."""
+    _RENDER_CACHE.clear()
+def _cache_put(key,value,limit=3):
+    if len(_RENDER_CACHE)>=limit:_RENDER_CACHE.clear()
+    _RENDER_CACHE[key]=value
 def surface_geometry(scene):
     """Reuse the pavement snapshot across render, signs and audit passes."""
     key=(id(scene.data),scene.revision)
     cached=getattr(scene,'_surface_geometry49',None)
     if not scene._transaction_depth and cached and cached[0]==key:
         return cached[1]
-    surfaces=_build_surface_geometry(scene)
+    pending=scene.__dict__.pop('_surface_job',None)
+    if pending is not None and pending[0]==key and not scene._transaction_depth:
+        # Built by a worker process while this thread produced the markings.
+        from frame_parallel import result as parallel_result
+        surfaces=parallel_result(pending[1],lambda:_build_surface_geometry(scene))
+    else:
+        surfaces=_build_surface_geometry(scene)
     if not scene._transaction_depth:scene._surface_geometry49=(key,surfaces)
     return surfaces
+
+_TAXI_PARTS_MEMO={}
 
 def _build_surface_geometry(scene):
     """Exact vector pieces outside runway rectangles; no raster boolean dependency."""
@@ -54,6 +77,7 @@ def _build_surface_geometry(scene):
         for i,a in enumerate(points):
             b=points[(i+1)%len(points)];c=points[(i+2)%len(points)];signs.append((b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]))
         if all(v>=-1e-8 for v in signs) or all(v<=1e-8 for v in signs):convex_aprons.append((points,(min(q[0] for q in points),min(q[1] for q in points),max(q[0] for q in points),max(q[1] for q in points))))
+    cutters=[g.rectangle(r['points'],r['props']['width']) for r in runways]
     stopping=[]
     for runway in runways:
         u=g.unit(*runway['points'])
@@ -62,9 +86,27 @@ def _build_surface_geometry(scene):
             if length:
                 tip=[origin[k]+sign*u[k]*length for k in (0,1)]
                 stopping.append(g.rectangle([origin,tip],runway['props']['width']))
+    cutters.extend(stopping)
+    # Taxi pieces depend only on the polygon and the runway/stopway/convex-apron
+    # cutters: memoise them across rebuilds so an edit re-cuts only what moved.
+    global _TAXI_PARTS_MEMO
+    context=(tuple((tuple(map(tuple,r['points'])),r['props']['width']) for r in runways),
+             tuple(tuple(map(tuple,s)) for s in stopping),
+             tuple(tuple(map(tuple,a)) for a,_ in convex_aprons))
+    memo=_TAXI_PARTS_MEMO
+    if memo.get('__context__')!=context or len(memo)>60000:
+        memo=_TAXI_PARTS_MEMO={'__context__':context}
+    from derived_cache import clone
     def taxi_parts(poly):
-        parts=exclude_runways(poly,runways)
-        for footprint in stopping:
+        try:key=tuple(map(tuple,poly))
+        except TypeError:return _taxi_parts(poly)
+        hit=memo.get(key)
+        if hit is None:
+            hit=memo[key]=clone(_taxi_parts(poly))
+        return clone(hit)
+    def _taxi_parts(poly):
+        parts=[poly]
+        for footprint in cutters:
             parts=[piece for part in parts for piece in subtract_convex(part,footprint)]
         if not poly:return parts
         x0,y0=min(q[0] for q in poly),min(q[1] for q in poly)
@@ -73,7 +115,13 @@ def _build_surface_geometry(scene):
             if x1<ax0 or ax1<x0 or y1<ay0 or ay1<y0:continue
             parts=[x for part in parts for x in subtract_convex(part,apron)]
         return parts
-    from pavement10 import clip_caps,runway_cap_planes,corridor_caps,runway_terminal
+    from pavement10 import clip_caps,runway_cap_planes,corridor_caps,runway_terminal,runway_approach_bank
+    def clipped_corridors(points,width,planes,kind):
+        for outline in corridor_parts(points,width):
+            poly=clip_caps(outline,planes)
+            if poly:
+                yield from ([poly] if kind=='RUNWAY' else taxi_parts(poly))
+
     caps=runway_cap_planes(scene)
     from pavement_geometry import rounded_terminal_joins,terminal_band
     junctions=crossings(scene)
@@ -101,38 +149,13 @@ def _build_surface_geometry(scene):
         planes=corridor_caps(a['points'],caps.get(aid,()))
         points=g.subpath(a['points'],*trims[aid]) if aid in trims else a['points']
         if shoulder:
-            poly=corridor(points,total)
-            poly=clip_caps(poly,planes)
-            pieces=([poly] if kind=='RUNWAY' else taxi_parts(poly)) if poly else []
-            shoulders += [dict(oid=aid,points=x,kind=kind) for x in pieces]
-        poly=clip_caps(corridor(points,p['width']),planes)
-        pieces=[poly] if kind=='RUNWAY' else taxi_parts(poly) if poly else []
-        pavement += [dict(oid=aid,points=x,kind=kind) for x in pieces]
-    for mid,m in scene.movements.items():
-        if not m.get('pavement_visible',True):continue
-        connector_kind=m.get('taxiway_kind39','CONNECTOR')
-        a=scene.assets[m['from']['asset']];b=scene.assets[m['to']['asset']]
-        if m['role'] in ('PUSHBACK','STAND_ENTRY') and a['props'].get('parent_id')==b['props'].get('parent_id') and a['props'].get('parent_id'):continue
-        pts=scene.movement_path(mid)
-        if g.length(pts)<.1:continue
-        shoulder=shoulder_width(connector_kind,m,max(shoulder_width(a['kind'],a['props']),shoulder_width(b['kind'],b['props'])))
-        planes=corridor_caps(pts,caps.get(mid,()))
-        if shoulder:
-            shoulders += [dict(oid=mid,points=x,kind=connector_kind) for x in taxi_parts(clip_caps(corridor(pts,m['width']+2*shoulder),planes))]
-        pavement += [dict(oid=mid,points=x,kind=connector_kind) for x in taxi_parts(clip_caps(corridor(pts,m['width']),planes))]
-        from junction_routes import branches,fork_polygon
-        for branch in branches(scene,m):
-            if not m.get('reverse_join_pavement',True):continue
-            oid=branch['oid'];bp=branch['points']
-            if shoulder:shoulders += [dict(oid=oid,points=x,kind=connector_kind) for x in taxi_parts(corridor(bp,m['width']+2*shoulder))]
-            pavement += [dict(oid=oid,points=x,kind=connector_kind) for x in taxi_parts(corridor(bp,m['width']))]
-            # The area enclosed by two forks and the receiving taxiway is bearing pavement.
-            fill=fork_polygon(scene,m,branch)
-            if len(fill)>2:
-                pavement += [dict(oid=mid+':fork',points=x,kind=connector_kind) for x in taxi_parts(fill)]
-    def store_arc(oid,arc,points,planes):
+            shoulders.extend(dict(oid=aid,points=x,kind=kind)
+                             for x in clipped_corridors(points,total,planes,kind))
+        pavement.extend(dict(oid=aid,points=x,kind=kind)
+                        for x in clipped_corridors(points,p['width'],planes,kind))
+    def store_arc(oid,arc,points,planes,**metadata):
         if not planes:
-            patches.append(dict(oid=oid,arc=arc,points=points))
+            patches.append(dict(oid=oid,arc=arc,points=points,**metadata))
             return
         from geometry11 import LineString,lines
         # Keep just the exposed curve pieces; do not recreate the cut-off circumference.
@@ -146,8 +169,53 @@ def _build_surface_geometry(scene):
             from geometry11 import polygon
             route=route.intersection(polygon(shell))
         for piece in lines(route):
-            patches.append(dict(oid=oid,arc=[list(q) for q in piece.coords],points=clip_caps(points,planes)))
+            patches.append(dict(oid=oid,arc=[list(q) for q in piece.coords],points=clip_caps(points,planes),**metadata))
 
+    for mid,m in scene.movements.items():
+        if not m.get('pavement_visible',True):continue
+        connector_kind=m.get('taxiway_kind39','CONNECTOR')
+        a=scene.assets[m['from']['asset']];b=scene.assets[m['to']['asset']]
+        if m['role'] in ('PUSHBACK','STAND_ENTRY') and a['props'].get('parent_id')==b['props'].get('parent_id') and a['props'].get('parent_id'):continue
+        pts=scene.movement_path(mid)
+        if g.length(pts)<.1:continue
+        shoulder=shoulder_width(connector_kind,m,max(shoulder_width(a['kind'],a['props']),shoulder_width(b['kind'],b['props'])))
+        planes=corridor_caps(pts,caps.get(mid,()))
+        shoulder_planes=list(planes)
+        for port in (a,b):
+            if port['kind']!='RUNWAY':continue
+            if bank:=runway_approach_bank(port,pts):
+                shoulder_planes.append(bank)
+        if shoulder:
+            shoulders += [dict(oid=mid,points=x,kind=connector_kind) for x in clipped_corridors(pts,m['width']+2*shoulder,shoulder_planes,connector_kind)]
+        pavement += [dict(oid=mid,points=x,kind=connector_kind) for x in clipped_corridors(pts,m['width'],planes,connector_kind)]
+        if m['role']=='RAPID_EXIT' and not m.get('legacy_attachment'):
+            for port,station in ((a,0.),(b,g.length(pts))):
+                if port['kind']!='RUNWAY':continue
+                for outer,dest in ((False,pavement),(True,shoulders)):
+                    if outer and not shoulder:continue
+                    for patch in rapid_runway_fillets(port,pts,station,m['width'],shoulder,outer):
+                        dest.extend(dict(oid=mid+':runway-fillet',points=piece,kind='FILLET')
+                                    for shape in (patch['polygon'],*patch['welds'])
+                                    for piece in taxi_parts(clip_caps(shape,shoulder_planes if outer else planes)))
+                        if not outer:
+                            store_arc(mid+':runway-fillet',patch['arc'],patch['polygon'],planes)
+        from junction_routes import branches,fork_polygon
+        for branch in branches(scene,m):
+            if not m.get('reverse_join_pavement',True):continue
+            if m.get('geometry')=='RAPID':
+                from smart_routes import reverse_surface
+                branch=reverse_surface(scene,m,branch)
+            oid=branch['oid'];bp=branch['points']
+            branch_planes=corridor_caps(bp,caps.get(mid,()))
+            for port in (a,b):
+                if port['kind']=='RUNWAY' and (bank:=runway_approach_bank(port,bp)):
+                    branch_planes.append(bank)
+            if shoulder:shoulders += [dict(oid=oid,points=x,kind=connector_kind) for x in clipped_corridors(bp,m['width']+2*shoulder,branch_planes,connector_kind)]
+            pavement += [dict(oid=oid,points=x,kind=connector_kind) for x in clipped_corridors(bp,m['width'],(),connector_kind)]
+            # The area enclosed by two forks and the receiving taxiway is bearing pavement.
+            fill=fork_polygon(scene,m,branch)
+            if len(fill)>2:
+                pavement += [dict(oid=mid+':fork',points=x,kind=connector_kind) for x in taxi_parts(fill)]
     for j in junctions:
         if j['id'] in bands:
             band=bands[j['id']]
@@ -163,25 +231,53 @@ def _build_surface_geometry(scene):
         planes=[end[:2] for aid,station in zip(j['assets'],j['stations'])
                 if aid in scene.assets and scene.assets[aid]['kind']=='RUNWAY'
                 and (end:=runway_terminal(scene.assets[aid],station))]
-        # Butt-ended corridors need a bearing core at a shared endpoint (L/T joins).
+        # Join the actual cross-sections of the arms at a shared end.
+        # A full disc extends into sectors where there is no connected pavement.
         routes=__import__('pavement_geometry').route_objects(scene)
-        apron_join=any(routes[aid]['kind']=='APRON_TAXIWAY' for aid in j['assets'])
-        if any(min(st,g.length(routes[aid]['points'])-st)<.1 for aid,st in zip(j['assets'],j['stations'])):
-            for outer in (True,False):
-                if outer and apron_join:continue
-                radius=max(routes[aid]['props']['width']/2+(shoulder_width(routes[aid]['kind'],routes[aid]['props']) if outer else 0) for aid in j['assets'])
-                pts=[[j['point'][0]+radius*math.cos(i*math.pi/48),j['point'][1]+radius*math.sin(i*math.pi/48)] for i in range(96)]
-                oid=j['id']+':core';dest=shoulders if outer else pavement
-                dest.extend(dict(oid=oid,points=x,kind='FILLET') for x in taxi_parts(clip_caps(pts,planes)))
-                if not outer:store_arc(oid,pts+[pts[0]],pts,planes)
+        arms=[(routes[aid],station) for aid,station in zip(j['assets'],j['stations'])]
+        shoulder_caps=[plane for plane in planes if all(
+            corridor_caps(route['points'],[plane]) for route,_ in arms if route['kind']!='RUNWAY')]
+        apron_join=any(route['kind']=='APRON_TAXIWAY' for route,_ in arms)
+        if any(min(st,g.length(route['points'])-st)<.1 for route,st in arms):
+            from turn_pad import hull
+            sections=[]
+            for route,station in arms:
+                path=route['points']
+                center,_=g.at(path,station)
+                for tip in (max(0.,station-.05),min(g.length(path),station+.05)):
+                    if abs(tip-station)<1e-6:continue
+                    inside,_=g.at(path,tip)
+                    if g.distance(center,inside)<1e-6:continue
+                    ux,uy=g.unit(center,inside)
+                    sections.append((route,inside,(-uy,ux)))
+            for outer,dest in ((False,pavement),(True,shoulders)):
+                if outer and (apron_join or not any(
+                        shoulder_width(route['kind'],route['props']) for route,_ in arms)):
+                    continue
+                edges=[]
+                for route,inside,normal in sections:
+                    props=route['props']
+                    half=props['width']/2+(shoulder_width(route['kind'],props) if outer else 0.)
+                    edges.extend([inside[k]+sign*normal[k]*half for k in (0,1)] for sign in (-1,1))
+                core=hull(edges)
+                if len(core)<3:continue
+                oid=j['id']+':core'
+                dest.extend(dict(oid=oid,points=piece,kind='FILLET')
+                            for piece in taxi_parts(clip_caps(core,shoulder_caps if outer else planes)))
         for outer in (True,False):
             if outer and apron_join:continue
             for p in fillets(scene,j,outer):
                 parts=[piece for shape in (p['polygon'],*p.get('welds',()))
-                       for piece in taxi_parts(clip_caps(shape,planes))]
+                       for piece in taxi_parts(clip_caps(shape,shoulder_caps if outer else planes))]
                 dest=shoulders if outer else pavement
                 dest += [dict(oid=j['id'],points=x,kind='FILLET') for x in parts]
-                if not outer:store_arc(j['id'],p['arc'],p['polygon'],planes)
+                if not outer and parts:
+                    metadata={key:p[key] for key in ('key','radius') if key in p}
+                    count=len(patches)
+                    store_arc(j['id'],p['arc'],p['polygon'],planes,**metadata)
+                    if 'radius' in metadata:
+                        dest[-len(parts)]['surface_radius_edges']=[
+                            dict(arc=row['arc'],**metadata) for row in patches[count:]]
     # Runways have their own material and are painted last, but taxi pieces have
     # already been subtracted geometrically (tested independently of draw order).
     pavement.sort(key=lambda x:x['kind']=='RUNWAY')
@@ -224,7 +320,49 @@ def runway_paint(a):
                 mark('TDZ_CODED',pos(station),t,width=sep,bars=(3,3,2,2,1,1)[i])
     return out
 
-def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None):
+def _ink_key(scene,surfaces,holds):
+    multicore=bool(getattr(scene,'multicore_enabled',True))
+    holds_signature={str(k):(h.get('point'),h.get('tangent'),h.get('span'),h.get('half'),h.get('enhanced')) for k,h in holds.items()}
+    runway_edge_visibility = tuple(
+        (aid, bool(asset['props'].get('edges_visible', True)))
+        for aid, asset in scene.assets.items() if asset['kind'] == 'RUNWAY'
+    )
+    return ('ink',hash((_freeze(surfaces.get('pavement')),_freeze(surfaces.get('shoulders')),
+                     _freeze(holds_signature),multicore)),runway_edge_visibility)
+
+def _ink_items(scene,surfaces,holds,key=None,future=None):
+    """Pavement-derived stripes/edges; cached on the pavement snapshot signature."""
+    key=key or _ink_key(scene,surfaces,holds)
+    cached=_RENDER_CACHE.get(key)
+    from derived_cache import clone
+    if cached is not None:return clone(cached)
+    if future is not None:
+        from frame_parallel import result as parallel_result
+        result=parallel_result(future,lambda:_compute_ink(scene,surfaces,holds,bool(getattr(scene,'multicore_enabled',True))))
+    else:
+        result=_compute_ink(scene,surfaces,holds,bool(getattr(scene,'multicore_enabled',True)))
+    _cache_put(key,clone(result))
+    return result
+
+def _compute_ink(scene,surfaces,holds,multicore):
+    from shoulders17 import bars as shoulder_stripes
+    from geometry11 import taxi_edges,runway_edges
+    if multicore and len(surfaces['pavement'])>=500:
+        from concurrent.futures import ThreadPoolExecutor
+        # All three GEOS passes read the same immutable surface snapshot.
+        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='pavement-edge') as workers:
+            shoulders_job=workers.submit(shoulder_stripes,scene,surfaces)
+            taxi_job=workers.submit(taxi_edges,scene,surfaces,holds)
+            runway_ink=runway_edges(scene,surfaces)
+            shoulder_ink=shoulders_job.result()
+            taxi_ink=taxi_job.result()
+    else:
+        shoulder_ink=shoulder_stripes(scene,surfaces)
+        taxi_ink=taxi_edges(scene,surfaces,holds)
+        runway_ink=runway_edges(scene,surfaces)
+    return (shoulder_ink,taxi_ink,runway_ink)
+
+def _base_items(scene,labels=False,facilities=True,protection=True,generated=None,chart_guides=False,stand_designs=None):
     from automatic_markings import generated_markings,holding_locations
     out=[];surfaces=surface_geometry(scene);runways=surfaces['runways'];junctions=crossings(scene)
     curves={mid:scene.movement_path(mid) for mid in scene.movements}
@@ -237,11 +375,14 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         elif a['kind']=='EQUIPMENT' and not a['props'].get('building_role19'):poly(a['id'],a['points'],COLORS['equipment'])
     for s in surfaces['shoulders']:
         poly(s['oid'],s['points'],COLORS['shoulder'])
-        out[-1].update(continuous_pavement=True,draw_band='surface')
+        out[-1].update(draw_band='surface',shoulder_base=True)
     for s in surfaces['pavement']:
         poly(s['oid'],s['points'],COLORS['runway'] if s['kind']=='RUNWAY' else COLORS['apron'] if s['kind']=='APRON' else COLORS['taxiway'])
-        out[-1]['draw_band']='surface'
-        if s['kind']=='APRON':out[-1]['apron_base']=True
+        out[-1].update(draw_band='surface',pavement_base=True)
+        if s.get('surface_radius_edges'):
+            out[-1]['surface_radius_edges']=s['surface_radius_edges']
+        if s['kind']=='APRON' and not scene.assets.get(s['oid'],{}).get('props',{}).get('turn_pad'):
+            out[-1]['apron_base']=True
         if s['kind'] in ('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE','CONNECTOR','FILLET'):
             out[-1]['continuous_pavement']=True
     from roads10 import paint as road_paint
@@ -253,7 +394,9 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     for runway in runways:
         for item in stopways(runway):
             out.append(dict(item,draw_band='surface') if item['type']=='polygon' and not item.get('stroke') else item)
-    if generated is None:generated=generated_markings(scene)
+    if generated is None:
+        stand_designs={}
+        generated=generated_markings(scene,stand_designs=stand_designs)
     holds={}
     for a in (list(generated.values()) if facilities else [])+[a for a in scene.assets.values() if a['kind']=='MARKING']:
         if a['props']['mark_type'] not in ('HOLD_A','HOLD_B','INTERMEDIATE','INTERMEDIATE_POINT'):continue
@@ -261,6 +404,18 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         if a['props']['mark_type']=='INTERMEDIATE':
             p,_=g.at(a['points'],g.length(a['points'])/2);u=(-u[1],u[0]);span=g.length(a['points'])
         holds[a['id']]=dict(point=p,tangent=u,span=span,half=1.05 if a['props']['mark_type'] in ('HOLD_A','HOLD_B') else .15)
+    # Independent heavy stages go to worker processes while this thread composes
+    # the guidance; identical functions, results joined below.
+    ink_key=ink_job=road_job=terminal_job=None
+    if not chart_guides:
+        import frame_parallel
+        if frame_parallel.worth(scene):
+            ink_key=_ink_key(scene,surfaces,holds)
+            data=frame_parallel.lite(scene.data)
+            if ink_key not in _RENDER_CACHE:
+                ink_job=frame_parallel.submit(frame_parallel.task_ink,data,surfaces,holds)
+            road_job=frame_parallel.submit(frame_parallel.task_road_paint,data,stand_designs)
+            terminal_job=frame_parallel.submit(frame_parallel.task_terminal_items,data)
     runway_boxes=[]
     for r in runways:
         a,b=r['points'];u=g.unit(a,b);p=r['props'];white=runway_center_width(scene,r)
@@ -303,7 +458,19 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             if abs(dx)>rx or abs(dy)>ry:continue
             if abs(dx*ux+dy*uy)<half and abs(-dx*uy+dy*ux)<span:return True
         return False
-    def clipped(oid,pts,blocked,color=COLORS['marking'],width=.15,dash=None,probe_offset=None):
+    hold_array=_np.array(hold_data,dtype=float).reshape(-1,8)
+    def holding_gap_many(P):
+        # Same predicate as holding_gap, evaluated for a whole sample row at once.
+        hidden=_np.zeros(len(P),dtype=bool)
+        if not len(hold_array) or not len(P):return hidden
+        x0,y0=P.min(axis=0);x1,y1=P.max(axis=0);H=hold_array
+        near=H[(H[:,0]+H[:,6]+1e-6>=x0)&(H[:,0]-H[:,6]-1e-6<=x1)&(H[:,1]+H[:,7]+1e-6>=y0)&(H[:,1]-H[:,7]-1e-6<=y1)]
+        X=P[:,0];Y=P[:,1]
+        for x,y,ux,uy,half,span,rx,ry in near.tolist():
+            dx=X-x;dy=Y-y
+            hidden|=(_np.abs(dx)<=rx)&(_np.abs(dy)<=ry)&(_np.abs(dx*ux+dy*uy)<half)&(_np.abs(-dx*uy+dy*ux)<span)
+        return hidden
+    def clipped(oid,pts,blocked,color=COLORS['marking'],width=.15,dash=None,probe_offset=None,blocked_many=None):
         path=g.PathIndex(pts);length=path.length
         if length<.01:return
         def state(station):
@@ -338,8 +505,14 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         else:stations=sorted(set(path.stations+[length*i/count for i in range(count+1)]))
         def flush():
             if len(chunk)>1:line(oid,g.simplify(chunk),color,width,dash,chunk_station)
-        for station in stations:
-            q,hidden=state(station)
+        if blocked_many is not None and probe_offset is None:
+            # Identical samples and predicate; only the predicate is batched.
+            samples=[path.at(station)[0] for station in stations]
+            flags=blocked_many(_np.array(samples,dtype=float).reshape(-1,2)).tolist()
+            sampled=zip(samples,flags)
+        else:
+            sampled=(state(station) for station in stations)
+        for station,(q,hidden) in zip(stations,sampled):
             if previous is not None and hidden!=previous[2]:
                 lo,hi=previous[0],station
                 for _ in range(10):
@@ -358,7 +531,11 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     from geometry11 import LineString,Point
     from guidance20 import junction_cuts
     routes=__import__('pavement_geometry').route_objects(scene)
-    straight_cuts=junction_cuts(scene,junctions,routes)
+    from lighting_closures import pavement_closures
+    closed_routes=pavement_closures(scene)
+    junction_guides={j['id']:turn_guides(scene,j) for j in junctions
+                     if chart_guides or not any(aid in closed_routes for aid in j['assets'])}
+    straight_cuts=junction_cuts(scene,junctions,routes,junction_guides)
     indexes={oid:LineString(routes[oid]['points']) for oid in straight_cuts}
     def junction_straight_hidden(oid,q):
         if oid not in straight_cuts:return False
@@ -367,6 +544,21 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                    (lo<=1e-6 and station<=lo) or
                    (hi>=indexes[oid].length-1e-6 and station>=hi)
                    for lo,hi in straight_cuts[oid])
+    def guide_hidden_many(oid):
+        # Vector form of holding_gap(q) or junction_straight_hidden(oid,q).
+        if oid not in straight_cuts:return holding_gap_many
+        axis=indexes[oid];total=axis.length;cuts=straight_cuts[oid]
+        def many(P):
+            hidden=holding_gap_many(P)
+            if not len(P):return hidden
+            station=_shapely.line_locate_point(axis,_shapely.points(P))
+            for lo,hi in cuts:
+                hit=(station>lo+1e-5)&(station<hi-1e-5)
+                if lo<=1e-6:hit|=station<=lo
+                if hi>=total-1e-6:hit|=station>=hi
+                hidden|=hit
+            return hidden
+        return many
     for a in []:  # Runway intersections are cut against every intersecting runway.
         if a['props'].get('edges_visible',True):
             w=.9 if a['props']['width']>=30 else .45
@@ -379,14 +571,15 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     for aid,a in scene.assets.items():
         kind=a['kind'];p=a['props'];pts=a['points']
         if kind in ('RUNWAY','APRON','PROTECTION','EQUIPMENT','CLOSED_AREA','MARKING','ROAD'):continue
-        if p.get('closed') and p.get('closure_kind')=='PERMANENT':continue
+        if not chart_guides and p.get('closed') and p.get('closure_kind')=='PERMANENT':continue
         if kind=='STAND':
             continue
         def straight_hidden(q):
             return junction_straight_hidden(aid,q)
         if p.get('center_visible',True):
             first=len(out)
-            clipped(aid,__import__('rules13').asset_guide(scene,a),lambda q:holding_gap(q) or straight_hidden(q),COLORS['white'] if kind=='ROAD' else COLORS['marking'],.15,[1,1] if kind=='ROAD' else None)
+            clipped(aid,__import__('rules13').asset_guide(scene,a),lambda q:holding_gap(q) or straight_hidden(q),COLORS['white'] if kind=='ROAD' else COLORS['marking'],.15,[1,1] if kind=='ROAD' else None,blocked_many=guide_hidden_many(aid))
+            for item in out[first:]:item['chart_taxi_owners']=(aid,)
             if p.get('rapid_exit') or p.get('rapid_drawn_axis56'):
                 for item in out[first:]:item['rapid_runway_guide']=True
         if False:  # Exact union boundaries are emitted below.
@@ -408,8 +601,6 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         arc=patch['arc'];middle=arc[len(arc)//2]
         test=offset(arc,.1)[len(arc)//2];sign=1 if g.inside(test,patch['points']) else -1
         for inset in (.075,.375):clipped(patch['oid'],offset(arc,sign*inset),lambda q:in_runway(q,.2) or holding_gap(q) or other_pavement(q,patch['oid']))
-    from lighting_closures import pavement_closures
-    closed_routes = pavement_closures(scene)
     for mid,m in scene.movements.items():
         if not m.get('guide_visible',True):continue
         pts=curves[mid]
@@ -424,37 +615,38 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                 if direction in (-1,1) and key=='to':direction=-direction
                 painted=extend_runway_guidance(scene,painted,a,index,direction_hint=direction,rapid=rapid)
         first=len(out)
-        clipped(mid,painted,lambda q:holding_gap(q) or junction_straight_hidden(mid,q),COLORS['white'] if m['role']=='PUSHBACK' else COLORS['marking'],.15,[1,1] if m['role']=='PUSHBACK' else None)
+        clipped(mid,painted,lambda q:holding_gap(q) or junction_straight_hidden(mid,q),COLORS['white'] if m['role']=='PUSHBACK' else COLORS['marking'],.15,[1,1] if m['role']=='PUSHBACK' else None,blocked_many=guide_hidden_many(mid))
+        if m['role']!='PUSHBACK':
+            for item in out[first:]:item['chart_taxi_owners']=(mid,)
         if m.get('geometry')=='RAPID':
             for item in out[first:]:item['rapid_runway_guide']=True
-        if False:  # Shared boundaries and reverse guides are handled independently. 
-            for side in (-1,1):
-                for inset in (.075,.375):clipped(mid,offset(pts,side*(m['width']/2-inset)),lambda q,outside:in_runway(q,.2) or other_pavement(outside,mid) or holding_gap(q),probe_offset=side*(inset+.25))
-            from junction_routes import branches
-            for branch in branches(scene,m):
-                port = m.get(branch.get('side','to'),m['to'])
-                if (m.get('join_reverse_visible',True) and m.get('geometry')!='RAPID'
-                        and mid not in closed_routes and port['asset'] not in closed_routes):
-                    clipped(branch['oid'],branch['points'],holding_gap)
-                if m.get('reverse_join_pavement',True):
-                    for side in (-1,1):
-                        for inset in (.075,.375):clipped(branch['oid'],offset(branch['points'],side*(m['width']/2-inset)),lambda q,outside:in_runway(q,.2) or other_pavement(outside,branch['oid']) or holding_gap(q),probe_offset=side*(inset+.25))
+        if m.get('geometry')!='RAPID':continue
+        from junction_routes import branches
+        for branch in branches(scene,m):
+            port=m[branch.get('side','to')]
+            if (m.get('join_reverse_visible',True)
+                    and mid not in closed_routes and port['asset'] not in closed_routes):
+                first=len(out)
+                clipped(branch['oid'],branch['points'],holding_gap,blocked_many=holding_gap_many)
+                for item in out[first:]:item['chart_taxi_owners']=(mid,port['asset'])
     for j in junctions:
-        if any(aid in closed_routes for aid in j['assets']):
-            continue
-        for guide in turn_guides(scene,j):
+        for guide in junction_guides.get(j['id'],()):
             points=junction_guide_path(scene,j,guide)
             first=len(out)
-            clipped(j['id'],points,holding_gap)
+            clipped(j['id'],points,holding_gap,blocked_many=holding_gap_many)
+            for item in out[first:]:
+                item['chart_taxi_owners']=tuple(j['assets'])
+                if 'radius' in guide:item['junction_radius_key']=guide['key']
             if any(scene.assets.get(aid,{}).get('kind')=='RUNWAY' for aid in j['assets']):
                 for item in out[first:]:item['runway_junction_guide32']=True
+    if chart_guides:return dict(guide=[item for item in out if item.get('chart_taxi_owners')],taxi_ink=[],runway_ink=[],road_paint=[],surfaces=surfaces,generated=generated,stand_designs=stand_designs)
     for aid,a in generated.items():
         if not facilities and a['props']['mark_type'] in ('HOLD_A','HOLD_B','TWY_ENHANCED','MANDATORY'):continue
         if a['props']['mark_type']=='TWY_ENHANCED':
             out.extend(__import__('enhanced19').render(scene,a))
         elif a['props']['mark_type']=='TWY_CENTER':
             for item in primitives(a):
-                clipped(aid,item['points'],holding_gap,item['stroke'],item['width'],item.get('dash'))
+                clipped(aid,item['points'],holding_gap,item['stroke'],item['width'],item.get('dash'),blocked_many=holding_gap_many)
         else:out.extend(primitives(a))
     from automatic_markings import entry_mark_hidden
     manual_signs=None
@@ -488,40 +680,51 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             for i,item in enumerate(paint(scene,a)):
                 if i==0:clipped(a['id'],item['points'],white_paint)
                 else:out.append(item)
-    from shoulders17 import bars as shoulder_stripes
-    from geometry11 import taxi_edges,runway_edges
-    if len(surfaces['pavement'])>=120:
-        from concurrent.futures import ThreadPoolExecutor
-        # All three GEOS passes read the same immutable surface snapshot.
-        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='pavement-edge') as workers:
-            shoulders_job=workers.submit(shoulder_stripes,scene,surfaces)
-            taxi_job=workers.submit(taxi_edges,scene,surfaces,holds)
-            runway_ink=runway_edges(scene,surfaces)
-            shoulder_ink=shoulders_job.result()
-            taxi_ink=taxi_job.result()
-    else:
-        shoulder_ink=shoulder_stripes(scene,surfaces)
-        taxi_ink=taxi_edges(scene,surfaces,holds)
-        runway_ink=runway_edges(scene,surfaces)
+    shoulder_ink,taxi_ink,runway_ink=_ink_items(scene,surfaces,holds,ink_key,ink_job)
+    for aid,asset in scene.assets.items():
+        props=asset['props']
+        if asset['kind']=='APRON' and props.get('destination_code23')=='RUNUP':
+            points=asset['points']
+            out.append(dict(type='line',oid=aid,points=points+[points[0]],
+                            stroke=COLORS['marking'],width=.25,dash=[3,2]))
     out.extend(shoulder_ink)
+    if road_job is not None:
+        from frame_parallel import result as parallel_result
+        painted_roads=parallel_result(road_job,lambda:road_paint(scene,stand_designs))
+    else:
+        painted_roads=road_paint(scene,stand_designs)
+    return dict(guide=out,taxi_ink=taxi_ink,runway_ink=runway_ink,road_paint=painted_roads,surfaces=surfaces,generated=generated,stand_designs=stand_designs,terminal_job=terminal_job)
+
+def _terminal_items(scene,job):
+    if job is None:return __import__('terminal19').items(scene)
+    from frame_parallel import result as parallel_result
+    return parallel_result(job,lambda:__import__('terminal19').items(scene))
+
+def _post_process(scene,base,generated,labels,facilities,board_enlarged=None):
+    out=base['guide'];taxi_ink=base['taxi_ink'];runway_ink=base['runway_ink'];surfaces=base['surfaces']
     from stand_overlap9 import paint_boundaries,clip_merged_stand_lines
     from stand13 import merge_work_zone_outlines,clip_work_zones_at_stands
     markings={**{k:a for k,a in scene.assets.items() if a['kind']=='MARKING'},**generated}
-    out=paint_boundaries(merge_work_zone_outlines(scene,out,markings),markings)
-    out=clip_work_zones_at_stands(out,markings)
+    from stand13 import style_work_zones,outline_work_zones
+    out=style_work_zones(scene,out,markings)
+    from stand_overlap9 import dash_stand_overlaps
+    out=dash_stand_overlaps(scene,paint_boundaries(merge_work_zone_outlines(scene,out,markings),markings),markings)
+    out=clip_work_zones_at_stands(out,markings,(
+        a['points'] for a in scene.assets.values() if a['props'].get('building_role19')=='BRIDGE'))
+    out=outline_work_zones(scene,out,markings)
     out=clip_merged_stand_lines(scene,out,markings)
     out.extend(taxi_ink)
     out.extend(runway_ink)
     from paint12 import interrupt as interrupt_paint
     from intersections17 import runway_priority
-    out.extend(road_paint(scene))
+    out.extend(base['road_paint'])
     out=__import__('roads11').separate_marks(scene,out,generated)
     from marks11 import finalize_items
     out=__import__('layout14').clip_apron_edges(scene,out,generated)
     out=__import__('layout14').solid_safety(out)
     if scene.data['meta'].get('hide_boards21_2'):
         out=[item for item in out if not item.get('sign_board21_2')]
-    rendered=__import__('model20').apron_colors(scene,finalize_items(scene,runway_priority(scene,style_items(scene,interrupt_paint(scene,runway_priority(scene,__import__('rules13').closure_items(scene,out,generated),generated),generated),generated),generated),generated)+__import__('terminal19').items(scene))
+    rendered=__import__('model20').apron_colors(scene,finalize_items(scene,runway_priority(scene,style_items(scene,interrupt_paint(scene,runway_priority(scene,__import__('rules13').closure_items(scene,out,generated),generated),generated),generated),generated),generated)+_terminal_items(scene,base.get('terminal_job')))
     if any(item.get('sign_board21_2') for item in rendered):
         from boards24 import clear_boards, pavement, project_augmentation
         if board_enlarged is None:board_enlarged=scene.data['meta'].get('enlarge_boards26',False)
@@ -537,6 +740,10 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     items=top_runway_paint(scene,rendered,generated)
     from papi21 import plan_items
     items.extend(plan_items(scene))
+    from stand13 import ga_labels
+    for asset in scene.assets.values():
+        if asset['kind']=='STAND' and asset['props'].get('ga_stand'):
+            items.extend(ga_labels(asset))
     styles=scene.data['meta'].get('object_display',{})
     items=ordered_draw_items(scene,items,generated)
     if not styles:return items
@@ -550,6 +757,38 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         opacity=style.get('opacity',1.)*parent.get('opacity',1.)
         if opacity>0:visible.append(dict(item,opacity=opacity) if opacity<1 else item)
     return visible
+
+def _detail(items,lod=0,view=None):
+    """Render-side LOD and viewport culling.
+
+    Returns a *subset* of the full frame: no geometry or style is altered, so a
+    culled/LOD frame is always pixel-consistent with the full one inside the
+    kept area. ``lod`` keeps polygons, thick lines and large labels only.
+    """
+    min_text,min_line={1:(1.5,0.2),2:(4.,2.)}.get(lod,(0.,0.))
+    box=tuple(view) if view is not None else None
+    out=[]
+    for item in items:
+        if min_line or min_text:
+            kind=item['type']
+            if kind=='text':
+                if float(item.get('size') or 0)<min_text:continue
+            elif kind=='line':
+                if float(item.get('width') or 0)<min_line:continue
+        if box is not None:
+            points=item.get('points')
+            if points:
+                xs=[q[0] for q in points];ys=[q[1] for q in points]
+                if max(xs)<box[0] or min(xs)>box[2] or max(ys)<box[1] or min(ys)>box[3]:continue
+        out.append(item)
+    return out
+
+
+def display_list(scene,labels=False,facilities=True,protection=True,board_enlarged=None,generated=None,chart_guides=False,*,stand_designs=None,lod=0,view=None):
+    base=_base_items(scene,labels,facilities,protection,generated,chart_guides,stand_designs)
+    if chart_guides:return base['guide']
+    items=_post_process(scene,base,base.get('generated',generated),labels,facilities,board_enlarged)
+    return _detail(items,lod,view) if (lod or view is not None) else items
 
 def draw_owner(item,generated):
     oid=item['oid']
@@ -575,7 +814,15 @@ def ordered_draw_items(scene,items,generated):
                 rows.sort(key=lambda item:(not item.get('black_underlay'),ranks[draw_owner(item,generated)]))
             else:
                 rows.sort(key=lambda item:ranks[draw_owner(item,generated)])
-    return base+objects
+    # Manual owner ordering only applies within each surface tier.
+    base.sort(key=lambda item:not item.get('shoulder_base',False))
+    span=[]
+    rest=[]
+    for item in objects:
+        oid=item['oid']
+        mark=generated.get(oid) or scene.assets.get(oid,{})
+        (span if mark.get('props',{}).get('mark_type')=='MAX_SPAN' else rest).append(item)
+    return base+rest+span
 
 
 def rapid_f6_guides(items):

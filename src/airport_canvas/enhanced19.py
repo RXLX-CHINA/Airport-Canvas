@@ -31,18 +31,25 @@ def refine(scene,result):
     cached=getattr(scene,'_enhanced_cache19',None)
     if not scene._transaction_depth and cached and cached[0]==key:
         for oid in cached[1]:result.pop(oid,None)
-        result.update(copy.deepcopy(cached[2]));return result
+        result.update(__import__('derived_cache').clone(cached[2]));return result
     before=set(result);result=_refine(scene,result)
-    if not scene._transaction_depth:scene._enhanced_cache19=(key,before-set(result),copy.deepcopy({k:v for k,v in result.items() if v['props'].get('enhanced_network19')}))
+    if not scene._transaction_depth:scene._enhanced_cache19=(key,before-set(result),__import__('derived_cache').clone({k:v for k,v in result.items() if v['props'].get('enhanced_network19')}))
     return result
 
 def network(scene,routes,marks,anchors):
     from guidance20 import project_visible,visible_intervals
     axes={aid:LineString(a['points']) for aid,a in routes.items()};stations={aid:{0.,g.length(a['points'])} for aid,a in routes.items()};cross=[];stops=set()
+    from geometry11 import STRtree
+    from shapely import box
+    ids=list(routes)
+    tree=STRtree([axes[aid] for aid in ids])
     for mark in marks:
         if mark['props'].get('mark_type') not in ('HOLD_A','HOLD_B'):continue
-        for aid,axis in axes.items():
-            q=Point(mark['points'][0])
+        x,y=mark['points'][0]
+        q=Point(x,y)
+        # Broad phase only. Preserve the strict distance test at the boundary.
+        for i in tree.query(box(x-.5,y-.5,x+.5,y+.5)):
+            aid=ids[i];axis=axes[aid]
             if axis.distance(q)<.5:
                 s=axis.project(q);stations[aid].add(s);stops.add((aid,round(s,6)))
     windows={aid:list(visible_intervals(a)) for aid,a in routes.items()}
@@ -68,9 +75,6 @@ def network(scene,routes,marks,anchors):
     for junction in crossings(scene):
         pair=arcs_by_junction.get(junction['id'])
         if pair:rounded.setdefault(pair,[]).append(Point(junction['point']))
-    ids=list(routes)
-    from geometry11 import STRtree
-    tree=STRtree([axes[aid] for aid in ids])
     for i,aid in enumerate(ids):
         for j in tree.query(axes[aid]):
             if int(j)<=i:continue
@@ -138,11 +142,13 @@ def _refine(scene,result):
     from automatic_markings import synthetic,entry_mark_hidden
     seeds=[];manual={};automatic=set();legacy={}
     from guidance20 import project_visible,routes as guidance_routes
-    routes=guidance_routes(scene)
+    routes=None
     for mark in list(result.values())+list(scene.assets.values()):
         p=mark['props']
-        if entry_mark_hidden(scene,mark):continue
         if p.get('mark_type')!='TWY_ENHANCED' or p.get('enhanced_orphan20') or p.get('enhanced_two_point'):continue
+        if entry_mark_hidden(scene,mark):continue
+        if routes is None:
+            routes=guidance_routes(scene)
         aid=p.get('enhanced_source20') or p.get('label_asset') or mark.get('owner')
         if aid not in routes:
             m=scene.movements.get(aid)

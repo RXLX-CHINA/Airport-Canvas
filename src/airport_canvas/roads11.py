@@ -5,13 +5,26 @@ import uuid
 import scene_geometry as g
 
 def intersections(scene,a):
-    from geometry11 import LineString,Point,parts,aircraft_routes
+    from geometry11 import LineString,Point,parts,aircraft_routes,STRtree
+    from shapely.geometry import box
     cache=getattr(scene,'_intersections11',None)
     if cache and cache[0]==scene.revision and not scene._transaction_depth and a['id'] in cache[1]:return cache[1][a['id']]
     if not cache or cache[0]!=scene.revision:cache=(scene.revision,{});scene._intersections11=cache
-    own=LineString(a['points']);out=[];targets={aid:b for aid,b in scene.assets.items() if b['kind']=='ROAD' and aid!=a['id']};targets.update(aircraft_routes(scene))
-    for b in targets.values():
-        other=LineString(b['points']);hits=own.intersection(other)
+    indexed=getattr(scene,'_road_axes11',None)
+    if scene._transaction_depth or indexed is None or indexed[0] is not scene.data or indexed[1]!=scene.revision:
+        targets={aid:b for aid,b in scene.assets.items() if b['kind']=='ROAD'}
+        targets.update(aircraft_routes(scene))
+        axes=[LineString(target['points']) for target in targets.values()]
+        indexed=(scene.data,scene.revision,list(targets.values()),axes,STRtree(axes))
+        if not scene._transaction_depth:scene._road_axes11=indexed
+    _,_,targets,axes,tree=indexed
+    own=LineString(a['points']);out=[]
+    x0,y0,x1,y1=own.bounds
+    # Preserve projected road endpoint contacts up to 0.02 m off the axis.
+    for index in sorted(tree.query(box(x0-.02,y0-.02,x1+.02,y1+.02))):
+        b=targets[index]
+        if b['id']==a['id']:continue
+        other=axes[index];hits=own.intersection(other)
         points=parts(hits,('Point',))
         if b['kind']=='ROAD':
             from roads10 import road_endpoint_contacts
@@ -72,7 +85,7 @@ def refresh_attachments(scene,aid):
 
 def generated(scene):
     cache=getattr(scene,'_road_signs11',None)
-    if cache and cache[0]==scene.revision and not scene._transaction_depth:return copy.deepcopy(cache[1])
+    if cache and cache[0]==scene.revision and not scene._transaction_depth:return __import__('derived_cache').clone(cache[1])
     from roads10 import roads,lane_pose
     from automatic_markings import synthetic
     out={}
@@ -96,7 +109,7 @@ def generated(scene):
                     if any(v['other']['kind']=='ROAD' and abs(s-v['station'])<v['half']+3 for v in intersections(scene,a)):continue
                     q,u=lane_pose(scene,a,s,lane);p=size_props('JET_BLAST',a['props']['width']/2)
                     mark=synthetic(a['id'],'JET_BLAST',[q,[q[k]+u[k]*10 for k in (0,1)]],f'JET:{i}:{lane}',road_id=a['id'],road_station=s,lane_side=lane,**p);out[mark['id']]=mark;taken.append((s,'JET_BLAST'));break
-    if not scene._transaction_depth:scene._road_signs11=(scene.revision,copy.deepcopy(out))
+    if not scene._transaction_depth:scene._road_signs11=(scene.revision,__import__('derived_cache').clone(out))
     return out
 
 def arrow(owner,q,u,width=1.2,length=4.,turns=None):
@@ -113,18 +126,32 @@ def arrow(owner,q,u,width=1.2,length=4.,turns=None):
         if merged:local=[list(p) for p in max(merged,key=lambda p:p.area).exterior.coords][:-1]
     return dict(type='polygon',oid=owner,points=[[q[k]+u[k]*x+v[k]*y for k in (0,1)] for x,y in local],fill='#ffffff',road_arrow11=True)
 
-def paint(scene):
+def paint(scene,stand_designs=None):
     from geometry11 import road_union,aircraft_union,LineString,Point,polygon,unary_union,lines,polygons
     from roads10 import roads,lane_pose
     from automatic_markings import synthetic
     from marking_catalog import primitives
     aa=roads(scene)
     if not aa:return []
-    union=road_union(scene);aircraft=__import__('roads18').checker_mask(scene);out=[]
-    def owner(point):return min(aa,key=lambda a:g.project(a['points'],point)[0])['id']
+    from roads18 import checker_mask
+    union=road_union(scene);out=[]
+    axes=[LineString(road['points']) for road in aa]
+    import numpy as _np,shapely as _shapely
+    axis_array=_np.array(axes,dtype=object)
+    def owner(point):
+        query=Point(point)
+        # One vectorised GEOS call instead of one Python call per road.
+        distances=_shapely.distance(axis_array,query).tolist()
+        nearest=min(distances)
+        candidates=[road for road,d in zip(aa,distances) if d<=nearest+1e-8]
+        if len(candidates)==1:
+            return candidates[0]['id']
+        return min(candidates,key=lambda road:g.project(road['points'],point)[0])['id']
+    warnings=generated(scene).values()
     # Heal sub-centimetre tessellation seams at two exact Bezier halves before
     # deriving the exterior; these are not road end caps.
     edge=union.buffer(.02,join_style=1).buffer(-.095,join_style=1).boundary
+    aircraft=checker_mask(scene,stand_designs,target=edge)
     # A free end stays a solid transverse line across the checker transition.
     caps=[]
     for road in aa:
@@ -152,10 +179,11 @@ def paint(scene):
         pts=[list(q) for q in line.coords]
         if line.length>.1:
             mid=line.interpolate(line.length/2);before=line.interpolate(max(0,line.length/2-.01));after=line.interpolate(min(line.length,line.length/2+.01));u=g.unit([before.x,before.y],[after.x,after.y]);left=[-u[1],u[0]];inside=union.covers(Point(mid.x+left[0]*.1,mid.y+left[1]*.1));shifted=line.offset_curve(.075 if inside else -.075)
+            road_id=owner(pts[0])
             for path in lines(shifted):
-                marks=primitives(synthetic(owner(pts[0]),'ROAD_STAGGER',[list(q) for q in path.coords],'CHECKER',line_width=.15,spacing=0))
+                marks=primitives(synthetic(road_id,'ROAD_STAGGER',[list(q) for q in path.coords],'CHECKER',line_width=.15,spacing=0))
                 for mark in marks:mark['road_checker11']=True
-                if scene.assets[owner(pts[0])]['props'].get('edges_visible',True):out.extend(marks)
+                if scene.assets[road_id]['props'].get('edges_visible',True):out.extend(marks)
     for a in aa:
         if a['props'].get('closed'):continue
         total=g.length(a['points']);axis=LineString(a['points']);junctions=intersections(scene,a)
@@ -168,7 +196,7 @@ def paint(scene):
         # Reserve sign footprints and one arrow station per approach, not a pile
         # of overlapping heads on every generated turn curve.
         for lane in ('A','B'):
-            reserved=occupied(scene,a['id'],lane)+[(m['props'].get('road_station',0),'JET_BLAST') for m in generated(scene).values() if m['props'].get('road_id')==a['id'] and m['props'].get('lane_side')==lane]
+            reserved=occupied(scene,a['id'],lane)+[(m['props'].get('road_station',0),'JET_BLAST') for m in warnings if m['props'].get('road_id')==a['id'] and m['props'].get('lane_side')==lane]
             positions=[]
             for j in junctions:
                 if j['other']['kind']!='ROAD':continue
@@ -251,21 +279,33 @@ def separate_marks(scene,items,generated):
         return Point(points[0])
 
     blocked = []
+    boxes = []
     hidden = set()
+
+    def collides(shape):
+        # Envelope rejection first; only overlapping envelopes need GEOS.
+        x0,y0,x1,y1 = shape.bounds
+        return any(not (bx1 < x0 or x1 < bx0 or by1 < y0 or y1 < by0) and shape.intersects(old)
+                   for (bx0,by0,bx1,by1),old in zip(boxes,blocked))
+
+    def block(shape):
+        grown = shape.buffer(.25)
+        blocked.append(grown)
+        boxes.append(grown.bounds)
     priority = {'PEDESTRIAN':0,'ROAD_STOP':1,'SPEED':2,'JET_BLAST':3,'ROAD_ARROW':4}
     order = sorted(marks,key=lambda oid:(oid not in scene.assets,
                    priority[(scene.assets.get(oid) or generated[oid])['props']['mark_type']]))
     for oid in order:
         indices = marks[oid]
         shape = unary_union([footprint(items[index]) for index in indices])
-        if oid not in scene.assets and any(shape.intersects(old) for old in blocked):
+        if oid not in scene.assets and collides(shape):
             hidden.update(indices)
         else:
-            blocked.append(shape.buffer(.25))
+            block(shape)
     for index in arrows:
         shape = footprint(items[index])
-        if any(shape.intersects(old) for old in blocked):
+        if collides(shape):
             hidden.add(index)
         else:
-            blocked.append(shape.buffer(.25))
+            block(shape)
     return [item for index,item in enumerate(items) if index not in hidden]

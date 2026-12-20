@@ -126,6 +126,9 @@ class ViewTools(C.QObject):
         for kind,label,_ in TEMPLATES:self.kind.addItem(tr(label),kind)
         self.kind.currentIndexChanged.connect(self.reset_anchor)
         layout.addWidget(self.kind)
+        draw=W.QPushButton(tr('绘制标识'),self.bar.q)
+        draw.clicked.connect(lambda:self.start(self.kind.currentData()))
+        layout.addWidget(draw)
         self.side = W.QComboBox(self.bar.q)
         for label,value in (('右侧','RIGHT'),('左侧','LEFT'),('两侧','BOTH')):
             self.side.addItem(tr(label),value)
@@ -217,10 +220,9 @@ class ViewTools(C.QObject):
         if self.active:
             self.exit()
         else:
-            if self.app._color17:
-                self.app.toggle_color17(False)
-            self.app.set_mode('SELECT')
+            self.app.prepare_display_mode()
             self.active = True
+            self.app.set_mode('SELECT')
             self.caption.setText(tr('标识编辑  F5'))
             self.bar.pack(fill='x',before=self.app._body11)
             self.reset_anchor()
@@ -241,6 +243,7 @@ class ViewTools(C.QObject):
         self.app.redraw()
 
     def start(self,kind):
+        if self.active:self.app.use_display_tools()
         self.drawing=True
         self.caption.setText('目的地与方向标识与标记牌' if not self.active else '标识编辑  F5')
         self.bar.pack(fill='x',before=self.app._body11)
@@ -421,6 +424,7 @@ class ViewTools(C.QObject):
         elif kind=='RUNWAY_EXIT':
             network={a['id']:a for a in app.scene.assets.values() if a['kind']=='RUNWAY'}
         tolerance = 13/app.zoom
+        network={aid:axis for aid,axis in network.items() if app.can_edit_object(aid)}
         hits = sorted((g.project(axis['points'],q)[0],aid) for aid,axis in network.items())
         if self.anchor is None:
             from guidance20 import snap_axis
@@ -429,7 +433,7 @@ class ViewTools(C.QObject):
                 pointer=set(app.canvas.find_overlapping(e.x-3,e.y-3,e.x+3,e.y+3))
                 for mark in app.scene.assets.values():
                     props=mark['props']
-                    if props.get('information_profile20_18')=='PAVEMENT' and props.get('sign_target21_2'):
+                    if app.can_edit_object(mark['id']) and props.get('information_profile20_18')=='PAVEMENT' and props.get('sign_target21_2'):
                         if pointer.intersection(app.canvas.find_withtag('owner:'+mark['id'])):
                             app.select(mark['id'])
                             self.append_branch()
@@ -679,19 +683,50 @@ class ViewTools(C.QObject):
             self.badge_theme25=dark
             self.badge.setStyleSheet('background:transparent;font-size:11px;color:'
                                      +('#bbdcee' if dark else '#25465b'))
-        c.delete('sign_preview25')
         enlarge=app.scene.data['meta'].get('enlarge_boards23')
         turn=math.degrees(getattr(c,'rotation21_2',0))
         if enlarge:self.draw_fixed(turn)
         elif getattr(self,'board_source25',None) is not None:self.clear_fixed()
-        if not self.active:return
+        if not self.active:
+            self.clear_preview25()
+            return
+        # The face vectors are kept between redraws; a pure pan only moves
+        # their parent group.  Zoom, rotation or new geometry rebuild them.
+        state=self.__dict__.get('_preview25')
+        view=(app.zoom,getattr(c,'rotation21_2',0),bool(enlarge))
+        if (state and state['source'] is app.render_items and state['view']==view
+                and self.preview_valid25(state) and not c._tags.get('drag11')):
+            state['group'].setPos(app.origin[0]-state['origin'][0],app.origin[1]-state['origin'][1])
+            c._z+=1;state['group'].setZValue(c._z)
+            return
+        self.clear_preview25()
         groups={}
         for item in app.render_items:
             board=item.get('sign_board21_2')
             if board is False or board is True and not enlarge:
                 groups.setdefault(item['oid'],[]).append(item)
+        c.enable_world21()
+        group=W.QGraphicsItemGroup(c._overlay_root21)
+        first=c._item_id
         for oid,items in groups.items():
-            self.draw_face(oid,items,app.screen,app.zoom,turn,'sign_preview25')
+            self.draw_face(oid,items,app.screen,app.zoom,turn,'sign_preview25',group)
+        c._z+=1;group.setZValue(c._z)
+        self._preview25=dict(source=app.render_items,view=view,origin=tuple(app.origin),group=group,
+                             ids=list(range(first+1,c._item_id+1)))
+
+    def preview_valid25(self,state):
+        import shiboken6
+        c=self.app.canvas;group=state['group']
+        return (shiboken6.isValid(group) and group.scene() is c.scene
+                and all(i in c._items for i in state['ids']))
+
+    def clear_preview25(self):
+        import shiboken6
+        c=self.app.canvas
+        c.delete('sign_preview25')
+        state=self.__dict__.pop('_preview25',None)
+        if state and shiboken6.isValid(state['group']) and state['group'].scene() is not None:
+            state['group'].scene().removeItem(state['group'])
 
     def viewport_input(self,event):
         kind = event.type()

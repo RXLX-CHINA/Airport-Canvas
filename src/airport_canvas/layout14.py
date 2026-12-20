@@ -19,7 +19,8 @@ def sync(scene):
     # Keep explicit attached waiting marks on the full pavement + shoulder span.
     for m in scene.assets.values():
         p=m['props'];parent=scene.assets.get(p.get('label_asset'))
-        if p.get('mark_type') in ('HOLD_A','HOLD_B') and parent:p['width']=parent['props']['width']+2*parent['props'].get('shoulder',0)
+        if p.get('mark_type') in ('HOLD_A','HOLD_B') and parent and not p.get('hold_width_manual'):
+            p['width']=parent['props']['width']+2*parent['props'].get('shoulder',0)
 
 def crossing(scene,p,tolerance):
     options=[]
@@ -39,6 +40,8 @@ def clip_apron_edges(scene,items,generated):
     # Clear the painted stroke, not just its mathematical centre. Also remove
     # manual/generated TWY_EDGE variants, which bypassed the shared edge pass.
     mask=unary_union(aprons).buffer(.46,join_style=2);out=[]
+    from shapely.prepared import prep
+    prepared=prep(mask)
     for item in items:
         mark=generated.get(item.get('oid')) or scene.assets.get(item.get('oid'));key=mark.get('props',{}).get('mark_type') if mark else None
         root=scene.assets.get(mark.get('owner')) if mark else None
@@ -46,7 +49,8 @@ def clip_apron_edges(scene,items,generated):
         edge=item.get('taxi_edge11') or key=='TWY_EDGE'
         if not edge or item['type']!='line':out.append(item);continue
         line=LineString(item['points'])
-        for segment in lines(line.difference(mask)):
+        clipped=line.difference(mask) if prepared.intersects(line) else line
+        for segment in lines(clipped):
             pts=[list(q) for q in segment.coords]
             if segment.length>.01:out.append(dict(item,points=pts,dash_offset=item.get('dash_offset',0)+line.project(Point(pts[0]))))
     return out

@@ -48,6 +48,20 @@ def canonical(sequence):
     sequence=re.sub(r'<Double-(\d)>',r'<Double-Button-\1>',sequence)
     return re.sub(r'([->])([A-Z])>',lambda m:m[1]+m[2].lower()+'>',sequence) if 'Control-' in sequence else sequence
 
+def focused_text_editor():
+    target=W.QApplication.focusWidget()
+    if isinstance(target,W.QGraphicsView) or isinstance(getattr(target,'parentWidget',lambda:None)(),W.QGraphicsView):
+        view=target if isinstance(target,W.QGraphicsView) else target.parentWidget()
+        proxy=view.scene().focusItem() if view.scene() else None
+        if isinstance(proxy,W.QGraphicsProxyWidget) and proxy.widget() is not None:
+            target=proxy.widget().focusWidget()
+    if isinstance(target,(W.QLineEdit,W.QTextEdit,W.QPlainTextEdit,W.QAbstractSpinBox,W.QKeySequenceEdit)):
+        return target
+    if isinstance(target,W.QComboBox) and target.isEditable():
+        return target
+    return None
+
+
 class EventHub(C.QObject):
     def eventFilter(self,obj,event):
         if event.type()==C.QEvent.Type.Wheel and isinstance(obj,W.QWidget):
@@ -61,6 +75,14 @@ class EventHub(C.QObject):
                         return True
                     break
                 page=page.parentWidget()
+        editor=(focused_text_editor() if event.type() in
+                (C.QEvent.Type.ShortcutOverride,C.QEvent.Type.KeyPress,C.QEvent.Type.KeyRelease) else None)
+        if editor is not None:
+            if event.type()==C.QEvent.Type.ShortcutOverride:
+                event.accept()
+                return True
+            if obj is not editor and not (isinstance(obj,W.QWidget) and editor.isAncestorOf(obj)):
+                return False
         ref=getattr(obj,'_ac_wrapper',None);widget=ref() if ref else None
         if widget is None or widget._destroyed:return False
         layout=getattr(widget,'viewport_layout11',None)
@@ -90,7 +112,7 @@ class EventHub(C.QObject):
             e.keysym=special.get(key,G.QKeySequence(key).toString());e.char=event.text();release=kind==C.QEvent.Type.KeyRelease;prefix='KeyRelease-' if release else ''
             top=widget.winfo_toplevel()
             shortcuts=top.__dict__.get('shortcuts21') if top is not None else None
-            if not release and shortcuts and shortcuts.dispatch(event,widget,e):return True
+            if editor is None and not release and shortcuts and shortcuts.dispatch(event,widget,e):return True
             if event.isAutoRepeat() and e.keysym in ('space','Shift_L','Control_L'):return False
             modifiers=('Control-' if e.state&4 else '')+('Shift-' if e.state&1 and e.keysym not in ('Shift_L',) else '')+('Alt-' if e.state&8 else '')
             name=e.keysym if len(e.keysym)!=1 else e.keysym.lower()
@@ -101,9 +123,7 @@ class EventHub(C.QObject):
         for seq in dict.fromkeys(canonical(s) for s in sequences):
             owners=[widget]
             keyboard=kind in (C.QEvent.Type.KeyPress,C.QEvent.Type.KeyRelease)
-            editing=widget.winfo_class() in ('Entry','Combobox','Text','Spinbox')
-            global_edit_key=(e.keysym in ('Escape','F5','F6','F7','F8') or e.keysym=='Return' and e.state&8 or e.state&4 and e.keysym.lower() in ('n','o','s','z','y'))
-            if keyboard and widget.winfo_toplevel() is not widget and (not editing or global_edit_key):owners.append(widget.winfo_toplevel())
+            if keyboard and editor is None and widget.winfo_toplevel() is not widget:owners.append(widget.winfo_toplevel())
             for owner in owners:
                 callbacks=list(owner._event_bindings21.get(seq,[]))
                 for callback in callbacks:
@@ -114,6 +134,7 @@ class EventHub(C.QObject):
                 if callbacks and widget.winfo_class() in ('Canvas','Frame','Label') and kind in (C.QEvent.Type.MouseButtonPress,C.QEvent.Type.MouseButtonRelease,C.QEvent.Type.MouseButtonDblClick,C.QEvent.Type.MouseMove,C.QEvent.Type.Wheel):consumed=True
                 if consumed:break
             if consumed:break
+            if editor is not None:continue
             for callback in list(_global.get(seq,[])):
                 if call(callback,e)=='break':consumed=True;break
         return consumed
@@ -217,11 +238,13 @@ class Widget:
         def update(value):
             if self._destroyed:return
             blocker=C.QSignalBlocker(self.q)
-            if isinstance(self.q,W.QComboBox):self.set(value)
+            if isinstance(self.q,W.QComboBox):
+                if self.get()!=str(value):self.set(value)
             elif isinstance(self.q,W.QAbstractButton) and self.q.isCheckable():self.q.setChecked(value==self._options.get('value',True))
             elif hasattr(self.q,'setText'):
                 from interface_language import tr
-                self.q.setText(tr(str(value)) if isinstance(self.q,W.QLabel) else str(value))
+                text=tr(str(value)) if isinstance(self.q,W.QLabel) else str(value)
+                if self.q.text()!=text:self.q.setText(text)
         variable._listeners.append(update);self._trace_links.append((variable,update));update(variable.get())
         if isinstance(self.q,W.QLineEdit):self.q.textChanged.connect(variable.set)
         elif isinstance(self.q,W.QComboBox):self.q.currentTextChanged.connect(lambda *_:variable.set(self.get()))
@@ -468,9 +491,11 @@ class Combobox(Widget):
                 if 'values' in kw:
                     self.q.clear()
                     from interface_language import tr
-                    for value in kw['values']:
+                    values=kw['values']
+                    for value in values:
                         raw=str(value)
-                        caption=raw if self.q.isEditable() else tr(raw,enum=True)
+                        label=values[value] if isinstance(values,dict) else raw
+                        caption=raw if self.q.isEditable() else tr(label,enum=True)
                         self.q.addItem(caption,raw)
                 self.set(desired)
         super().configure(**kw)

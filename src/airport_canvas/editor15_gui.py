@@ -81,7 +81,7 @@ class Editor15(Editor14):
             if a and a['kind']=='STAND':
                 self.hide_field11('move_snap14');sec=self.section('引入线绑定与吸附');self.property_field(sec,'snap_tolerance15','控制点吸附距离 m',a['props'].get('snap_tolerance15',2.),'float')
                 if a['props'].get('auxiliary'):
-                    self.hide_field11('lead_type');self.property_field(sec,'lead_type','辅助机位引入构型',a['props'].get('lead_type','A'),'radio',list('ABCD'))
+                    self.hide_field11('lead_type');self.property_field(sec,'lead_type','辅助机位引入构型',a['props'].get('lead_type','A'),'radio',['A','B','C','D','ICAO'])
             if a and a['props'].get('crossing_full13'):
                 self.hide_field11('crossing_skew13');sec=self.section('横道剪切');self.property_field(sec,'crossing_skew13','横跨方向倾斜角 °',a['props'].get('crossing_skew13',0),'float')
         finally:self._inspector_busy=False
@@ -173,9 +173,10 @@ class Editor15(Editor14):
         rows=[('m',1.),('ft',.3048)] if units=='BOTH' else [('ft',.3048)] if units=='FT' else [('m',1.)];bottom=c.winfo_height()-12;lengths=[nice_length(self.zoom,f) for _,f in rows];width=max(p for n,p in lengths)+16;height=24*len(rows)
         dark=getattr(self,'_dark_mode24',False)
         background,ink=('#202e3d','#d6e7f3') if dark else ('#f7fafc','#264659')
-        c.create_rectangle(14,bottom-height,14+width,bottom+4,fill=background,outline='',tags='scale14')
+        left=14+getattr(c,'ruler_margin',0)
+        c.create_rectangle(left,bottom-height,left+width,bottom+4,fill=background,outline='',tags='scale14')
         for i,((label,factor),(n,pixels)) in enumerate(zip(rows,lengths)):
-            y=bottom-i*24;x=22;c.create_line(x,y-4,x,y,x+pixels,y,x+pixels,y-4,fill=ink,width=2,tags='scale14');c.create_text(x+pixels/2,y-11,text=f'{n:g} {label}',fill=ink,font=('Segoe UI',8),tags='scale14')
+            y=bottom-i*24;x=left+8;c.create_line(x,y-4,x,y,x+pixels,y,x+pixels,y-4,fill=ink,width=2,tags='scale14');c.create_text(x+pixels/2,y-11,text=f'{n:g} {label}',fill=ink,font=('Segoe UI',8),tags='scale14')
     def gesture11(self):return self._shear15 or super().gesture11()
     def cancel_action(self,e=None):
         if self._shear15:self.canvas.itemconfigure('owner:'+self._shear15['aid'],state='normal')
@@ -226,8 +227,9 @@ class Editor15(Editor14):
                 items=display_list(self.scene,self.labels.get(),self.facilities.get(),self.protection.get(),board_enlarged=mode[0])
                 selected = modes.get(mode[1])
                 if selected=='F8':
-                    from chart_f8 import saved_region
+                    from chart_f8 import saved_region,layout_items,settings
                     items,_=mode_items(self.scene,selected,items)
+                    items=layout_items(items,settings(self.scene).get('page',{}).get('airport_rotation',0.))
                     full[mode]=(items,saved_region(self.scene,items))
                     return full[mode]
                 if selected and selected!='MAP':
@@ -334,6 +336,7 @@ class Editor15(Editor14):
         cancelled=self._export_cancel=threading.Event()
         with self.processing('正在准备导出快照'):
             snapshot=AirportScene(self.scene.data)
+            snapshot.multicore_enabled=getattr(self,'multicore_enabled',True)
         self._export15=q;self.export_progress15.pack(side='right',padx=8);self.export_progress15.configure(value=0);self.status.set('导出准备中')
         class ExportCancelled(Exception):
             pass

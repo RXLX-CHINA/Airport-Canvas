@@ -2,6 +2,8 @@
 from pathlib import Path
 import sys
 import os
+from functools import lru_cache
+from threading import local
 if os.name=='nt' and sys.version_info[:2]==(3,12):
     vendor=Path(__file__).with_name('_vendor')
     if vendor.is_dir() and str(vendor) not in sys.path:sys.path.insert(0,str(vendor))
@@ -24,9 +26,21 @@ def unary_union(geometries,grid_size=None,**kwargs):
         repaired=[set_precision(make_valid(shape),precision) for shape in geometries if shape is not None and not shape.is_empty]
         return _union_raw(repaired,grid_size=precision,**kwargs)
 
+_polygon_cache=local()
+
+def _valid_polygon(coords):
+    return make_valid(Polygon(coords))
+
 def polygon(points):
     if len(points)<3:return GeometryCollection()
-    return make_valid(Polygon(points))
+    # The same pieces feed pavement, boards, edges and underlays. Shapely 2
+    # geometries are immutable. Keep GEOS preparation private to each thread.
+    if len(points)>64 or not isinstance(points,(list,tuple)):
+        return _valid_polygon(points)
+    cached=getattr(_polygon_cache,'lookup',None)
+    if cached is None:
+        cached=_polygon_cache.lookup=lru_cache(maxsize=4096)(_valid_polygon)
+    return cached(tuple(map(tuple,points)))
 
 def parts(geometry,kind=None):
     if geometry is None or geometry.is_empty:return []
@@ -39,6 +53,8 @@ def polygons(geometry):return parts(geometry,('Polygon',))
 def ownership_vertices(coords,routes):
     """Keep short numbered segments selectable after a geometric union."""
     endpoints=[a['points'][i] for a in routes for i in (0,-1)]
+    if len(coords)>1 and len(endpoints)>16:
+        return _ownership_vertices_np(coords,endpoints)
     result=[]
     for p,q in zip(coords,coords[1:]):
         dx,dy=q[0]-p[0],q[1]-p[1];length2=dx*dx+dy*dy
@@ -49,6 +65,30 @@ def ownership_vertices(coords,routes):
                 if 1e-8<t<1-1e-8:cuts.add(t)
         result.extend([[p[0]+t*dx,p[1]+t*dy] for t in sorted(cuts)[:-1]])
     if coords:result.append(list(coords[-1]))
+    return result
+
+def _ownership_vertices_np(coords,endpoints):
+    # Same arithmetic as the scalar loop, evaluated for blocks of segments.
+    import numpy as np
+    C=np.asarray([c[:2] for c in coords],dtype=float)
+    E=np.asarray([e[:2] for e in endpoints],dtype=float)
+    P=C[:-1];D=C[1:]-P
+    L2=D[:,0]*D[:,0]+D[:,1]*D[:,1]
+    result=[]
+    block=max(1,200000//max(1,len(E)))
+    with np.errstate(divide='ignore',invalid='ignore'):
+        for start in range(0,len(P),block):
+            p=P[start:start+block];d=D[start:start+block];l2=L2[start:start+block]
+            T=((E[None,:,0]-p[:,None,0])*d[:,None,0]+(E[None,:,1]-p[:,None,1])*d[:,None,1])/l2[:,None]
+            keep=(T>1e-8)&(T<1-1e-8)&(l2[:,None]>1e-12)
+            for i in range(len(p)):
+                px,py=p[i].tolist();dx,dy=d[i].tolist()
+                result.append([px+0.*dx,py+0.*dy])
+                row=keep[i]
+                if row.any():
+                    for t in np.unique(T[i][row]).tolist():
+                        result.append([px+t*dx,py+t*dy])
+    result.append(list(coords[-1]))
     return result
 
 def aircraft_routes(scene):
@@ -79,10 +119,11 @@ def road_bend_patches(scene):
     extra=road_union(scene).difference(filled)
     result=[]
     from apron_ops20_18 import simple_parts
+    tree=STRtree([LineString(a['points']) for a in roads])
     for part in simple_parts(extra):
         if part.area<.00001:continue
         point=part.representative_point()
-        owner=min(roads,key=lambda a:g.project(a['points'],[point.x,point.y])[0])
+        owner=roads[int(min(tree.query_nearest(point)))]
         result.append(dict(oid=owner['id'],points=[list(p) for p in part.exterior.coords][:-1],
                            kind='ROAD',type='polygon',fill=owner['props'].get('pavement_color','#737b83'),
                            surface10=True))
@@ -141,7 +182,17 @@ def taxi_edges(scene,surfaces,holds,lighting=False):
                           for a in routes.values() if a['kind']=='APRON_TAXIWAY')
         geometries.extend(polygon(piece['points']).intersection(apron)
                           for piece in surfaces['fillets'] if len(piece['points'])>=3)
-    union=unary_union(geometries,grid_size=.0001)
+    grid=.0001
+    union=unary_union(geometries,grid_size=grid)
+    # A sliver between joined pavement pieces becomes a false painted island
+    # when the marking inset expands it. Keep holes with a core on the union grid.
+    cleaned=[]
+    for footprint in polygons(union):
+        holes=[ring for ring in footprint.interiors
+               if not Polygon(ring).buffer(-grid).is_empty]
+        cleaned.append(footprint if len(holes)==len(footprint.interiors)
+                       else Polygon(footprint.exterior,holes))
+    union=unary_union(cleaned,grid_size=grid)
     mask=[polygon(a['points']).buffer(.46,join_style=2) for a in scene.assets.values() if a['kind']=='APRON']
     # Taxi pavement was cut at the runway perimeter. Suppress the inset
     # boundary of that cut on all four sides, including at a runway end.
@@ -200,11 +251,20 @@ def taxi_edges(scene,surfaces,holds,lighting=False):
 def runway_edges(scene,surfaces):
     from pavement_geometry import offset
     aa=[a for a in scene.assets.values() if a['kind']=='RUNWAY'];out=[]
-    mouth=unary_union([polygon(s['points']) for s in surfaces['pavement'] if s['kind'] not in ('RUNWAY','ROAD')]+[LineString(a['points']).buffer(a['props']['width']/2,cap_style=2,join_style=1) for a in aircraft_routes(scene).values()])
+    pavement=unary_union([polygon(s['points']) for s in surfaces['pavement']
+                          if s['kind'] not in ('RUNWAY','ROAD')])
+    routes=[(LineString(route['points']),route['props']['width']) for route in aircraft_routes(scene).values()]
     for a in aa:
         if not a['props'].get('edges_visible',True):continue
         w=.9 if a['props']['width']>=30 else .45
-        blocked=unary_union([polygon(g.rectangle(b['points'],b['props']['width']+.05)) for b in aa if b['id']!=a['id']]+[mouth.buffer(w/2+.05)])
+        runway_polygon=polygon(g.rectangle(a['points'],a['props']['width']))
+        # A nearby parallel route is not a runway mouth merely because its
+        # nominal width overlaps the runway. Use the actual pavement there.
+        contacts=[axis.buffer(width/2,cap_style=2,join_style=1)
+                  for axis,width in routes if axis.intersects(runway_polygon)]
+        mouth=unary_union([pavement,*contacts])
+        blocked=unary_union([polygon(g.rectangle(b['points'],b['props']['width']+.05))
+                             for b in aa if b['id']!=a['id']]+[mouth.buffer(w/2+.05)])
         for side in (-1,1):
             path=LineString(offset(a['points'],side*(min(30,a['props']['width']/2)-w/2)))
             for line in lines(path.difference(blocked)):

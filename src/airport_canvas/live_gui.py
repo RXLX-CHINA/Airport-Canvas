@@ -1,5 +1,7 @@
 """Responsive scene editor: retained vectors, debounced forms, dependency jobs."""
 import copy
+import json
+from pathlib import Path
 from contextlib import contextmanager
 import math
 import time
@@ -18,6 +20,20 @@ from scene_rules import validate_scene
 from qt_renderer21 import CanvasRenderer
 from marking_catalog import CATALOG,primitives
 import scene_geometry as g
+import logging
+from platform_profile import MOBILE,exceeds_budget
+
+
+_budget_warned=set()
+
+
+def warn_mobile_budget(count):
+    """Informational only: flag frames a mobile port would have to LOD/cull."""
+    if not exceeds_budget(MOBILE,count):return
+    bucket=count//1000
+    if bucket in _budget_warned:return
+    _budget_warned.add(bucket)
+    logging.getLogger('airport_canvas.render').warning('frame has %d primitives (> %d mobile budget); enable LOD before porting',count,MOBILE.max_primitives_full)
 
 
 def live_demo():
@@ -40,41 +56,79 @@ def live_demo():
     scene.past.clear();return scene
 
 
-def build_frame(data,options):
-    scene=AirportScene(data)
+def build_frame(data,options,multicore=True,lod=0,view=None):
+    scene=AirportScene(data,share_data=True,validate=False)
+    scene.multicore_enabled=multicore
+    scene.parallel_frames=multicore
+    __import__('frame_parallel').prefetch_surfaces(scene)
     start=time.perf_counter()
-    generated=generated_markings(scene)
-    items=display_list(scene,*options,generated=generated)
+    stand_designs={}
+    generated=generated_markings(scene,stand_designs=stand_designs)
+    items=display_list(scene,*options,generated=generated,stand_designs=stand_designs,lod=lod,view=view)
+    warn_mobile_budget(len(items))
+    __import__('qt_renderer21').prepare_underlays(items)
     return items,generated,crossings(scene),(time.perf_counter()-start)*1000
 
-def build_audit(data):return validate_scene(AirportScene(data))
+def build_frame_auto(base,data,options,multicore=True):
+    """Local update around the edit when possible, complete frame otherwise.
+
+    Returns (kind, frame, boxes): kind is 'local' or 'full'."""
+    import os
+    from incremental_frame import build_local_frame,item_boxes
+    generated=scene=stand_designs=None
+    if base is not None and os.environ.get('AC_LOCAL_FRAMES','1')!='0':
+        try:
+            if base.get('boxes') is None:base['boxes']=item_boxes(base['items'])
+            frame,generated,stand_designs,scene=build_local_frame(base,data,options,multicore)
+            if frame is not None:
+                items=frame[0]
+                __import__('qt_renderer21').prepare_underlays(items)
+                return 'local',frame[:4],item_boxes(items),(frame[4] if len(frame)>4 else {})
+        except Exception:
+            logging.getLogger(__name__).exception('local frame failed; using the complete frame')
+            generated=scene=stand_designs=None
+    if generated is not None and scene is not None:
+        start=time.perf_counter()
+        items=display_list(scene,*options,generated=generated,stand_designs=stand_designs)
+        warn_mobile_budget(len(items))
+        __import__('qt_renderer21').prepare_underlays(items)
+        return 'full',(items,generated,crossings(scene),(time.perf_counter()-start)*1000),None,{}
+    return 'full',build_frame(data,options,multicore),None,{}
+
+def build_audit(data,generated=None):return validate_scene(AirportScene(data),generated=generated)
+
+
+_RELEASE_TITLE=json.loads(Path(__file__).with_name('VERSION.json').read_text(encoding='utf-8'))['release']
 
 
 class LiveEditor(EditorApp):
     def update_title(self):
-        super().update_title();self.title(self.title().replace('Airport Canvas —','Airport Canvas 4.0 —'))
+        super().update_title();self.title(self.title().replace('Airport Canvas',_RELEASE_TITLE,1))
     def __init__(self,scene=None):
         self._property_after=None;self._render_after=None;self._audit_after=None;self._poll_after=None
-        self._zoom_after=None
+        self._zoom_after=None;self._zoom_camera_after=None
         self._dirty_fields=set();self._inspector_token=0;self._renderer=None;self.auto_assets={};self._junctions=[]
         self._syncing_tree=False;self._selected_form=None;self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='airport-geometry')
-        self._future=None;self._pending_frame=False;self._frame_key=None;self._drag_data=None
+        self._future=None;self._pending_frame=False;self._frame_key=None;self._asset_drag_active=None
         self._audit_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='airport-audit');self._audit_future=None;self._audit_poll_after=None
         self.last_build_ms=0;self._closed=False
+        self._frame_base=None;self._frame_mode=None;self._frame_data=None;self._reconcile_after=None
         self._last_edit=None;self._last_edit_time=0;self._field_controls={}
         super().__init__(scene or live_demo())
         self.bind('<Destroy>',self._destroy_event,add='+')
+        if getattr(self,'multicore_enabled',True):__import__('frame_parallel').warm_up()
 
     def _destroy_event(self,e):
         if e.widget!=self:return
         self._closed=True
-        for key in ('_property_after','_render_after','_audit_after','_poll_after','_zoom_after','_audit_poll_after'):
+        for key in ('_property_after','_render_after','_audit_after','_poll_after','_zoom_after','_zoom_camera_after','_audit_poll_after'):
             handle=getattr(self,key,None)
             if handle:
                 try:self.after_cancel(handle)
                 except tk.TclError:pass
         self._executor.shutdown(wait=False,cancel_futures=True)
         self._audit_executor.shutdown(wait=False,cancel_futures=True)
+        __import__('frame_parallel').shutdown()
 
     def _build(self):
         super()._build()
@@ -145,6 +199,12 @@ class LiveEditor(EditorApp):
             routes=route_objects(self.scene)
             for j in self._junctions:entries[j['id']]=('CAT:JUNCTION',' × '.join(routes[k]['name'] for k in j['assets']),'岔路口')
             done=set()
+            # Rows whose label/type were already written by the previous sync are
+            # left untouched (Qt item updates dominate on large projects).
+            written=self.__dict__.setdefault('_tree_written',{})
+            language=getattr(__import__('interface_language'),'language',None)
+            if written.get('__tree__') is not self.tree or written.get('__language__')!=language:
+                written.clear();written['__tree__']=self.tree;written['__language__']=language
             def ensure(oid):
                 if oid in done:return
                 parent,name,kind=entries[oid]
@@ -152,13 +212,18 @@ class LiveEditor(EditorApp):
                 elif parent:parent=''
                 if self.tree.exists(oid):
                     if self.tree.parent(oid)!=parent:self.tree.move(oid,parent,'end')
-                    self.tree.item(oid,text=name,values=(kind,))
-                else:self.tree.insert(parent,'end',iid=oid,text=name,values=(kind,),open=not oid.startswith('AUTO:'))
+                    if written.get(oid)!=(name,kind):
+                        self.tree.item(oid,text=name,values=(kind,));written[oid]=(name,kind)
+                else:
+                    self.tree.insert(parent,'end',iid=oid,text=name,values=(kind,),open=not oid.startswith('AUTO:'))
+                    written[oid]=(name,kind)
                 done.add(oid)
             for oid in entries:ensure(oid)
             def remove_stale(parent=''):
                 for oid in self.tree.get_children(parent):
-                    if oid not in entries:self.tree.delete(oid)
+                    if oid not in entries:
+                        self.tree.delete(oid)
+                        written.pop(oid,None)
                     else:remove_stale(oid)
             remove_stale()
             if self.selection and self.tree.exists(self.selection) and self.tree.selection()!=(self.selection,):self.tree.selection_set(self.selection)
@@ -213,8 +278,30 @@ class LiveEditor(EditorApp):
             bar.pack_forget()
             text.pack_forget()
 
+    def prepare_project_frame(self):
+        self._fit_after_open=None
+        lighting=self.__dict__.get('lighting_view')
+        if lighting is not None and hasattr(lighting,'release_retained_layers'):
+            lighting.release_retained_layers()  # F7 vectors of the previous project
+        if not self._large_scene50():return
+        self.render_items=[]
+        self.auto_assets={}
+        self._junctions=[]
+        self._generated_revision=None
+        self._rendered_scene50=self.scene
+        self._fit_after_open=self.scene
+
     def refresh(self):
-        if getattr(self,'_rendered_scene50',None) is self.scene and self._large_scene50():
+        if (getattr(self,'_rendered_scene50',None) is self.scene
+                and self.__dict__.get('_generated_revision')==(self.scene,self.scene.revision)
+                and self._frame_key==self.current_frame_key()
+                and self._future is None and not self._pending_frame):
+            self.highlight_tool();self.update_inspector();self.update_title();self.redraw();return
+        if getattr(self,'_rendered_scene50',None) is self.scene and (
+                self._large_scene50()
+                or any(a['kind']=='STAND' and a['props'].get('helicopter_stand')
+                       for a in self.scene.assets.values())
+                or any(a['props'].get('mark_type')=='HELIPAD' for a in self.auto_assets.values())):
             self.highlight_tool()
             self.update_inspector()
             self.update_title()
@@ -229,25 +316,64 @@ class LiveEditor(EditorApp):
 
     def rebuild_scene(self):
         self._frame_key=None;self.highlight_tool()
-        self.auto_assets=generated_markings(self.scene)
-        self.render_items=display_list(self.scene,*self.options(),generated=self.auto_assets)
+        self.scene.multicore_enabled=getattr(self,'multicore_enabled',True)
+        self.scene.parallel_frames=self.scene.multicore_enabled
+        __import__('frame_parallel').prefetch_surfaces(self.scene)
+        stand_designs={}
+        self.auto_assets=generated_markings(self.scene,stand_designs=stand_designs)
+        self.render_items=display_list(self.scene,*self.options(),generated=self.auto_assets,stand_designs=stand_designs)
         self._junctions=crossings(self.scene)
         self._rendered_scene50=self.scene
+        self._generated_revision=(self.scene,self.scene.revision)
         self.sync_tree();self.update_inspector();self.redraw();self.update_title();self.schedule_audit()
 
     def options(self):return self.labels.get(),self.facilities.get(),self.protection.get()
-    def current_frame_key(self):return id(self.scene),self.scene.revision,self.options()
+    def current_frame_key(self):return id(self.scene),self.scene.revision,self.options(),getattr(self,'multicore_enabled',True)
     def schedule_frame(self):
         self._pending_frame=True
         if self._render_after:self.after_cancel(self._render_after)
         self._render_after=self.after(16,self.start_frame)
-    def start_frame(self):
+    def _frame_snapshot(self):
+        """Reuse one immutable snapshot while the document revision is unchanged."""
+        cached=getattr(self,'_frame_snapshot50',None)
+        if cached is None or cached[0] is not self.scene or cached[1]!=self.scene.revision:
+            cached=(self.scene,self.scene.revision,copy.deepcopy(self.scene.data))
+            self._frame_snapshot50=cached
+        return cached[2]
+    def _local_base(self):
+        base=self._frame_base
+        if (base is None or base.get('scene') is not self.scene or base.get('options')!=self.options()
+                or base.get('multicore')!=getattr(self,'multicore_enabled',True) or base.get('chain',0)>=8
+                or not self._large_scene50()):
+            return None
+        return base
+    def start_frame(self,full=False):
         self._render_after=None
         if self._future is not None:return
+        if self._reconcile_after:self.after_cancel(self._reconcile_after);self._reconcile_after=None
         key=self.current_frame_key();self._pending_frame=False;self._frame_key=key
         self.show_processing('frame','正在计算编辑预览')
-        self._future=self._executor.submit(build_frame,copy.deepcopy(self.scene.data),self.options())
+        data=self._frame_snapshot();self._frame_data=data
+        base=None if full else self._local_base()
+        if base is not None and base.get('data') is data:base=None
+        self._frame_mode='auto' if base is not None else 'full'
+        if base is not None:
+            self._future=self._executor.submit(build_frame_auto,base,data,self.options(),getattr(self,'multicore_enabled',True))
+        else:
+            self._future=self._executor.submit(build_frame,data,self.options(),getattr(self,'multicore_enabled',True))
         self._poll_after=self.after(10,self.poll_frame)
+    def _reconcile_frame(self):
+        """When the editor is idle, replace a local update by the complete frame."""
+        self._reconcile_after=None
+        if self._closed:return
+        gesture=getattr(self,'gesture11',None)
+        if (self.drag or (gesture and gesture()) or self._future is not None or self._pending_frame
+                or self._render_after):
+            self._reconcile_after=self.after(800,self._reconcile_frame);return
+        base=self._frame_base
+        if base is None or base.get('kind')!='local' or base.get('scene') is not self.scene:return
+        if base.get('revision')!=self.scene.revision:return
+        self.start_frame(full=True)
     def poll_frame(self):
         self._poll_after=None
         if self._closed or self._future is None:return
@@ -255,11 +381,32 @@ class LiveEditor(EditorApp):
         future=self._future;self._future=None
         self.show_processing('frame',None)
         try:
-            frame=future.result()
+            frame=future.result();kind='full';boxes=None
+            if self._frame_mode=='auto':kind,frame,boxes,_stats=frame
             if self._frame_key==self.current_frame_key():
                 self.render_items,self.auto_assets,self._junctions,self.last_build_ms=frame
-                self.sync_tree();self.redraw()
-        except (ValueError,TypeError) as exc:self.property_error.configure(text='几何预览：'+str(exc))
+                previous=self._frame_base or {}
+                self._frame_base=dict(scene=self.scene,revision=self.scene.revision,data=self._frame_data,
+                                      items=self.render_items,generated=self.auto_assets,boxes=boxes,
+                                      options=self.options(),multicore=getattr(self,'multicore_enabled',True),
+                                      kind=kind,chain=(previous.get('chain',0)+1 if kind=='local' else 0))
+                if kind=='local':
+                    if self._reconcile_after:self.after_cancel(self._reconcile_after)
+                    self._reconcile_after=self.after(1500,self._reconcile_frame)
+                self._generated_revision=(self.scene,self.scene.revision)
+                self.sync_tree()
+                if getattr(self,'_fit_after_open',None) is self.scene:
+                    self._fit_after_open=None
+                    self.fit()
+                    finish=getattr(self,'finish_project_loading',None)
+                    if finish:finish(painted=True)
+                else:self.redraw()
+        except (ValueError,TypeError) as exc:
+            if self._frame_key==self.current_frame_key() and getattr(self,'_fit_after_open',None) is self.scene:
+                self._fit_after_open=None
+                finish=getattr(self,'finish_project_loading',None)
+                if finish:finish()
+            self.property_error.configure(text='几何预览：'+str(exc))
         if self._pending_frame or self._frame_key!=self.current_frame_key():self.start_frame()
 
     def schedule_audit(self):
@@ -267,11 +414,15 @@ class LiveEditor(EditorApp):
         self._audit_after=self.after(700,self.run_audit)
     def run_audit(self):
         self._audit_after=None
-        if self.drag or self._audit_future is not None or self._future is not None or self._pending_frame:
+        gesture=getattr(self,'gesture11',None)
+        if (self.drag or (gesture and gesture()) or self._audit_future is not None
+                or self._future is not None or self._pending_frame):
             self.schedule_audit();return
         self._audit_key=(id(self.scene),self.scene.revision)
         self.show_processing('audit','正在审查机场工程')
-        self._audit_future=self._audit_executor.submit(build_audit,copy.deepcopy(self.scene.data));self._audit_poll_after=self.after(25,self.poll_audit)
+        generated=self.auto_assets if (
+            getattr(self,'_generated_revision',None)==(self.scene,self.scene.revision)) else None
+        self._audit_future=self._audit_executor.submit(build_audit,copy.deepcopy(self.scene.data),generated);self._audit_poll_after=self.after(25,self.poll_audit)
     def poll_audit(self):
         self._audit_poll_after=None
         if self._closed or self._audit_future is None:return
@@ -498,6 +649,12 @@ class LiveEditor(EditorApp):
             for key,(var,kind) in self.editor_vars.items():
                 if key.startswith('guide_'):data['guides'][key[6:]]=bool(var.get())
                 elif key.startswith('straight_'):data[key]=bool(var.get())
+                elif key=='widen_main':data[key]=self._widen_choices[var.get()]
+                elif key in ('widen_left','widen_right','widen_taper'):
+                    value=float(var.get())
+                    if not math.isfinite(value) or (value<0 and (key=='widen_taper' or value!=-1)):
+                        raise ValueError('Invalid junction widening distance')
+                    data[key]=value
             self.scene.configure_junction(self.selection,**data);self._dirty_fields.clear();self.property_error.configure(text='')
             self.schedule_frame();self.schedule_audit();self.update_title()
         except (ValueError,TypeError) as exc:self.property_error.configure(text='未应用：'+str(exc))
@@ -505,11 +662,12 @@ class LiveEditor(EditorApp):
     def pick(self,p,paths_only=False):
         if not paths_only:
             for aid,a in reversed(list(self.auto_assets.items())):
+                if not self.can_edit_object(aid):continue
                 for item in primitives(a):
                     if item['type']=='polygon' and item.get('fill') and g.inside(p,item['points']):return 0,aid,0,p
             from route_geometry import reverse_join
             for mid,m in self.scene.movements.items():
-                if m.get('geometry')=='RAPID' and m.get('reverse_join_pavement',True):
+                if self.can_edit_object(mid) and m.get('geometry')=='RAPID' and m.get('reverse_join_pavement',True):
                     branch=reverse_join(self.scene,m)
                     if branch:
                         d,station,q=g.project(branch['points'],p)
@@ -518,17 +676,20 @@ class LiveEditor(EditorApp):
 
     def click(self,e):
         self.apply_properties();super().click(e)
-        self._drag_data=copy.deepcopy(self.scene.data) if self.drag and self.selection in self.scene.assets else None
+        self._asset_drag_active=bool(self.drag and self.selection in self.scene.assets)
 
     def motion(self,e):
-        if self.drag and self._drag_data and self.selection in self.scene.assets:
+        if self.drag and self._asset_drag_active and self.selection in self.scene.assets:
             oid=self.selection
             point=self.world(e.x,e.y)
             self.drag['pending_point39']=point
             self.canvas.delete('asset_preview39')
             start=self.drag.get('start',point)
             delta=[point[k]-start[k] for k in (0,1)]
-            for aid in [oid,*descendants(self.scene,oid)]:
+            members=self.drag.get('preview_members')
+            if members is None:
+                members=self.drag['preview_members']=(oid,*descendants(self.scene,oid))
+            for aid in members:
                 a=self.scene.assets.get(aid)
                 if not a:continue
                 points=[[q[k]+delta[k] for k in (0,1)] for q in a['points']]
@@ -543,9 +704,9 @@ class LiveEditor(EditorApp):
         super().motion(e)
 
     def release(self,e):
-        if self.drag and self._drag_data:
+        if self.drag and self._asset_drag_active:
             drag=self.drag
-            self._drag_data=None
+            self._asset_drag_active=None
             self.drag=None
             self.canvas.delete('asset_preview39')
             point=drag.get('pending_point39')
@@ -554,6 +715,7 @@ class LiveEditor(EditorApp):
                 with self.scene.transaction('拖动对象或控制点'):
                     oid=self.selection
                     a=self.scene.assets[oid]
+                    affected={oid} if 'vertex' in drag else {oid,*descendants(self.scene,oid)}
                     if 'vertex' in drag:
                         old=g.length(a['points'])
                         a['points'][drag['vertex']]=point
@@ -566,7 +728,8 @@ class LiveEditor(EditorApp):
                         dx,dy=(point[k]-drag['start'][k] for k in (0,1))
                         self.scene.translate(oid,dx,dy)
                     for m in self.scene.movements.values():
-                        if m.get('geometry')=='RAPID':
+                        if m.get('geometry')=='RAPID' and any(
+                                m[side]['asset'] in affected for side in ('from','to')):
                             plan=rapid_layout(self.scene,m)
                             m['to'].update(station=plan['station'],direction=plan['direction'])
                 self.schedule_frame();self.update_inspector();self.schedule_audit();self.update_title()
@@ -622,6 +785,21 @@ class LiveEditor(EditorApp):
         if self.mode=='JUNCTION' or oid and oid.startswith('J:'):
             for j in self._junctions:
                 x,y=self.screen(j['point']);c.create_oval(x-7,y-7,x+7,y+7,fill='#d8f2f7',outline='#098ba8',width=2,tags='overlay')
+                if self.mode!='JUNCTION' or oid!=j['id'] or getattr(self,'sketch_active',False):continue
+                from junction_radius_edit import editable_guides
+                key=(self.scene,self.scene.revision,oid)
+                cached=getattr(self,'_junction_radius_guides',None)
+                if cached is None or cached[0]!=key:
+                    cached=(key,editable_guides(self.scene,j))
+                    self._junction_radius_guides=cached
+                visible=self.scene.data['junctions'].get(oid,{}).get('guides',{})
+                for number,guide in enumerate(cached[1],1):
+                    pts=guide['points']
+                    if not visible.get(guide['key'],True):
+                        c.create_line(*[v for p in pts for v in self.screen(p)],fill='#527685',width=1,dash=(4,3),tags='overlay')
+                    x,y=self.screen(g.at(pts,g.length(pts)/2)[0])
+                    c.create_oval(x-9,y-9,x+9,y+9,fill='#173446',outline='#e5f9ff',width=1,tags='overlay')
+                    c.create_text(x,y,text=str(number),fill='#ffffff',font=('Segoe UI',9,'bold'),tags='overlay')
         if self.points:
             pts=[self.screen(p) for p in self.points]
             if len(pts)>1:c.create_line(*[v for p in pts for v in p],fill='#0f9ebb',width=2,dash=(5,3),tags='overlay')
@@ -639,9 +817,19 @@ class LiveEditor(EditorApp):
         p=self.world(e.x,e.y);self.zoom=max(.01,min(250,self.zoom*(1.15 if e.delta>0 else 1/1.15)))
         x,y=self.screen(p)
         self.origin=[self.origin[0]+e.x-x,self.origin[1]+e.y-y]
+        self._zoom_camera_active=self.preview_zoom_camera()
         if self._zoom_after:self.after_cancel(self._zoom_after)
-        self._zoom_after=self.after(16,self.finish_zoom)
-    def finish_zoom(self):self._zoom_after=None;self.redraw()
+        self._zoom_after=self.after(120 if self._zoom_camera_active else 16,self.finish_zoom)
+
+    def preview_zoom_camera(self):
+        return False
+
+    def finish_zoom(self):
+        self._zoom_after=None
+        self._zoom_camera_active=False
+        self.redraw()
+        if self._pending_frame and self._future is None and self._render_after is None:
+            self.schedule_frame()
 
     def delete_selected(self):
         if self.selection in self.auto_assets:

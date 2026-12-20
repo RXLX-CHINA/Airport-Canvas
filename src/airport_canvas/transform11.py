@@ -33,6 +33,7 @@ def generated_signs_only(scene,oids,displayed):
     return bool(oids) and all(
         oid.startswith('AUTO:')
         and displayed.get(oid,{}).get('props',{}).get('information_profile20_18') in ('BOARD','PAVEMENT')
+        and 'mandatory_side21_2' not in displayed.get(oid,{}).get('props',{})
         and not scene.data['generated_overrides'].get(oid,{}).get('editable_nodes')
         for oid in oids
     )
@@ -92,7 +93,7 @@ def apply(scene,oids,center=(0,0),angle=0.,delta=(0,0)):
                             if scale!=1:world=[pivot[k]+(world[k]-pivot[k]-old.get('dx' if k==0 else 'dy',0))*scale+old.get('dx' if k==0 else 'dy',0) for k in (0,1)]
                             world=transform(world);d=[world[k]-o[k] for k in (0,1)];node[field]=[sum(d[k]*u[k] for k in (0,1))/max(.01,length),sum(d[k]*v[k] for k in (0,1))]
                     scene.data['generated_overrides'][oid]=dict(old,editable_nodes=nodes,dx=0,dy=0,rotation=0,scale=1)
-                else:update_generated(scene,oid,a['name'],points,a['props'])
+                else:update_generated(scene,oid,a['name'],points,a['props'],displayed=a)
         for aid in ids:
             if aid not in scene.assets:continue
             a=scene.assets[aid];original15=copy.deepcopy(a)

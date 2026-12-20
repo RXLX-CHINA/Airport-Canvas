@@ -1,4 +1,4 @@
-﻿#define AppVersion "1.0"
+﻿#define AppVersion "1.4"
 
 [Setup]
 AppId=AirportCanvas.Desktop

@@ -13,16 +13,20 @@ def baseline(a,scene=None):
     return previous(a,scene)
 def deform(path,edits):
     if not edits:return path
-    L=g.length(path);stations=[0.];out=[]
-    for p,q in zip(path,path[1:]):stations.append(stations[-1]+g.distance(p,q))
+    lengths=[g.distance(p,q) for p,q in zip(path,path[1:])]
+    L=sum(lengths)
+    stations=[0.]
+    for length in lengths:stations.append(stations[-1]+length)
+    influences=[(station,vector,max(station,L-station,.01)) for station,vector in edits]
+    out=[]
     for q,s in zip(path,stations):
         delta=[0.,0.]
-        for station,vector in edits:
-            reach=max(station,L-station,.01);weight=max(0,1-abs(s-station)/reach);weight=weight*weight*(3-2*weight)
+        for station,vector,reach in influences:
+            weight=max(0,1-abs(s-station)/reach);weight=weight*weight*(3-2*weight)
             for k in (0,1):delta[k]+=vector[k]*weight
         out.append([q[k]+delta[k] for k in (0,1)])
     return out
-def geometry(a,scene=None):
+def geometry(a,scene=None,*,project_numbers=True):
     base=baseline(a,scene);paths={p['key']:p['points'] for p in base['paths']};branches=[];kind=a['props'].get('lead_type','A');edits=a['props'].get('junction_edits14',{}) if a['props'].get('junction_type14',kind)==kind else {}
     for n,number in enumerate(base['numbers']):
         # A/D entry and turn are separated by an identifier plate. Reconstruct
@@ -30,11 +34,20 @@ def geometry(a,scene=None):
         side=1 if local(a,number['point'])[1]>0 else -1
         entry=paths.get('ENTRY_STUB:'+str(side),paths.get('ENTRY:'+str(side),[]));turn=paths.get('TURN:'+str(side),[])
         if kind=='C':path=paths.get('LABEL_STUB',[])+paths.get('ALIGN',[])
+        elif kind=='B' and not (entry and turn):
+            path=base['uncut_turns'][side]
         elif entry and turn:
-            reach=min(6.,g.length(entry)*.45,g.length(turn)*.3);left=g.subpath(entry,0,g.length(entry)-reach);right=g.subpath(turn,reach,g.length(turn));gap=g.cubic(left[-1],right[0],g.at(entry,g.length(entry)-reach)[1],g.at(turn,reach)[1],g.distance(left[-1],right[0])*.45,steps=128);path=left+gap[1:]+right[1:]
+            entry_length=g.length(entry)
+            turn_length=g.length(turn)
+            reach=min(6.,entry_length*.45,turn_length*.3)
+            left=g.subpath(entry,0,entry_length-reach)
+            right=g.subpath(turn,reach,turn_length)
+            gap=g.cubic(left[-1],right[0],g.at(entry,entry_length-reach)[1],
+                        g.at(turn,reach)[1],g.distance(left[-1],right[0])*.45,steps=128)
+            path=left+gap[1:]+right[1:]
         else:path=turn
         if len(path)<2:continue
-        path=copy.deepcopy(path);L=g.length(path);changes=[]
+        path=[q[:] for q in path];L=g.length(path) if edits else 0.;changes=[]
         for key,s in [('ENTRY:'+str(side),0.),('BEND:'+str(side),L*.55),('MERGE',L)]:
             if key in edits:
                 old,_=g.at(path,s);target=world(a,edits[key]);changes.append((s,[target[k]-old[k] for k in (0,1)]))
@@ -42,7 +55,10 @@ def geometry(a,scene=None):
         parent=scene.assets.get(a['props'].get('entry_asset')) if scene else None
         if parent and a['props'].get('entry_attached',True) and kind!='C':
             target=g.project(parent['points'],path[0])[2];path=deform(path,[(0,[target[k]-path[0][k] for k in (0,1)])])
-        branches.append(dict(key=str(side),points=path,number=number,index=n,default_station=g.project(path,number['point'])[1]))
+        branch=dict(key=str(side),points=path,number=number,index=n)
+        if project_numbers:
+            branch['default_station']=g.project(path,number['point'])[1]
+        branches.append(branch)
     return base,branches
 def design(a,scene=None):
     base,branches=geometry(a,scene);kind=a['props'].get('lead_type','A');numbers=[];paths=[];h=a['props'].get('number_height',4);before=5*h/8+1;after=5*h/8+h/2+1

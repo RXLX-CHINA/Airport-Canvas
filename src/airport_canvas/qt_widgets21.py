@@ -153,6 +153,7 @@ class Treeview(Scrollable,Widget):
                 for column in range(self.q.columnCount()):
                     if spec.get('foreground'):item.setForeground(column,G.QBrush(G.QColor(spec['foreground'])))
                     if spec.get('background'):item.setBackground(column,G.QBrush(G.QColor(spec['background'])))
+        if kw and option is None:return ''  # Tk returns '' when configuring an item
         data=dict(text=item.text(0),values=tuple(item.data(i,Qt.ItemDataRole.UserRole) or item.text(i) for i in range(1,self.q.columnCount())),open=item.isExpanded(),tags=item.data(0,Qt.ItemDataRole.UserRole+1) or ())
         return data.get(option) if option else data
     def set(self,iid,column=None,value=None):

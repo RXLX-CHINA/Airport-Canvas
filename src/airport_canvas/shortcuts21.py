@@ -25,8 +25,12 @@ COMMANDS=(
     ('segments','<F6>','F6','彩色分段模式'),
     ('lighting','<F7>','F7','灯光模式'),
     ('chart','<F8>','F8','航图模式'),
+    ('pavement_sketch','<F9>','F9','道面线稿模式'),
     ('true_north',None,'Alt+N','真北朝上'),
     ('grid_north',None,'Alt+Return','工程网格朝上'),
+    ('rulers',None,'R','画布标尺'),
+    ('reference_direction',None,'P','拾取参照方向'),
+    ('layer_transparency',None,'T','切换临时图层透明度'),
 )
 GLOBAL_COMMANDS={'new','open','save','undo','redo','signs','segments','lighting','chart','true_north','grid_north'}
 FIXED=(
@@ -53,6 +57,10 @@ def normalize(values):
     result={}
     used={}
     for action,_,default,label in COMMANDS:
+        # An existing user assignment takes precedence over a newly introduced default.
+        if action in ('rulers','reference_direction') and action not in values and any(
+                isinstance(v,str) and v.upper()==default for v in values.values()):
+            default=''
         raw=values.get(action,default)
         if not isinstance(raw,str):raise ValueError(tr('快捷键格式无效。'))
         if not raw.strip():
@@ -84,6 +92,9 @@ class Shortcuts:
         for action,native in [('true_north',view.north_action),('grid_north',view.grid_action)]:
             native.setShortcuts([])
             self.callbacks[action]=(lambda event,native=native:native.trigger(),)
+        self.callbacks['rulers']=(lambda event:app.drafting.ruler.toggle(),)
+        self.callbacks['reference_direction']=(lambda event:app.drafting.pick(),)
+        self.callbacks['layer_transparency']=(lambda event:app.toggle_layer_transparency(),)
         from user_settings34 import read
         config=read(app._preferences34)
         try:

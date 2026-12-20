@@ -80,6 +80,19 @@ def corridor_caps(points,planes):
         for x,y in points)]
 
 
+def runway_approach_bank(runway,points):
+    """Limit shoulder spill from a one-sided approach at the runway centreline."""
+    start,end=runway['points']
+    ux,uy=g.unit(start,end)
+    offsets=[ux*(y-start[1])-uy*(x-start[0]) for x,y in points]
+    half=runway['props']['width']/2
+    if max(offsets)>half and min(offsets)>=-half:
+        return start,end
+    if min(offsets)<-half and max(offsets)<=half:
+        return end,start
+    return None
+
+
 def clip_caps(polygon,planes):
     for start,end in planes:polygon=halfplane(polygon,start,end)
     return polygon
@@ -90,10 +103,10 @@ def clip_end_shoulder(scene,aid,polygon):
 
 
 
-def snap_stopway(scene,point,zoom):
+def snap_stopway(scene,point,zoom,visible=None):
     hits=[]
     for runway in scene.assets.values():
-        if runway['kind']!='RUNWAY':continue
+        if runway['kind']!='RUNWAY' or visible and not visible(runway['id']):continue
         width=runway['props']['width']
         limit=max(width*.7,min(30,16/max(.01,zoom)))
         for end,q in (('a',runway['points'][0]),('b',runway['points'][-1])):

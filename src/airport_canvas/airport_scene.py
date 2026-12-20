@@ -1,4 +1,4 @@
-"""Persistent airport scene, transactional edits and directed movement graph."""
+﻿"""Persistent airport scene, transactional edits and directed movement graph."""
 import copy
 from contextlib import contextmanager
 from datetime import date
@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 import uuid
 import scene_geometry as g
+
+MAX_PROJECT_BYTES=110_000_000
 
 PATH_KINDS={'RUNWAY','TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE','STAND','ROAD'}
 AREA_KINDS={'APRON','PROTECTION','EQUIPMENT','CLOSED_AREA'}
@@ -21,8 +23,8 @@ def finite(v,name,low=None,positive=False):
     return float(v)
 
 class AirportScene:
-    def __init__(self,data=None):
-        self.data=copy.deepcopy(data) if data else dict(format='runway-generator-scene',version=1,
+    def __init__(self,data=None,share_data=False,validate=True):
+        self.data=(data if share_data else copy.deepcopy(data)) if data else dict(format='runway-generator-scene',version=1,
             meta=dict(name='未命名机场',units='m',crs='LOCAL_DESIGN',magnetic_declination=None,
                       design_date='2026-11-17',ruleset='MH5001-2021 / 修订案I-IV：部分实现'),
             scenario=dict(name='日间设计',date='2026-11-17',night=False,rvr=1000,
@@ -34,7 +36,23 @@ class AirportScene:
         self.data.setdefault('groups',{})
         self.data.setdefault('generated_overrides',{})
         self.revision=0
-        self.past=[];self.future=[];self._transaction_depth=0;self.validate_structure()
+        self.on_commit=None
+        self.changed_oids=None
+        self.changed_rest=True
+        self.past=[];self.future=[];self._transaction_depth=0
+        if validate:self.validate_structure()
+
+    def _collect_changes(self,old):
+        """Return the object ids touched since ``old`` and whether other data changed."""
+        changed=set()
+        for section in ('assets','movements'):
+            before=old.get(section) or {};after=self.data.get(section) or {}
+            for oid,record in after.items():
+                if before.get(oid)!=record:changed.add(oid)
+            changed|=set(before)-set(after)
+        rest_before={k:v for k,v in old.items() if k not in ('assets','movements')}
+        rest_after={k:v for k,v in self.data.items() if k not in ('assets','movements')}
+        return changed,rest_before!=rest_after
 
     @property
     def assets(self): return self.data['assets']
@@ -104,7 +122,7 @@ class AirportScene:
             for key in ('lead_radius','aircraft_span','fuselage_width','safety_clearance','wing_station'):
                 if key in p:finite(p[key],key,0,positive=True)
             if a['kind']=='STAND' and p.get('wing_station',1)>=p.get('aircraft_length',sc['aircraft_length']):raise ValueError('Wing station outside aircraft length')
-            if a['kind']=='STAND' and p.get('lead_type','A') not in ('A','B','C','D'):raise ValueError('Invalid lead-in type')
+            if a['kind']=='STAND' and p.get('lead_type','A') not in ('A','B','C','D','ICAO'):raise ValueError('Invalid lead-in type')
             if a['kind']=='STAND':
                 if p.get('lead_direction','BOTH') not in ('BOTH','LEFT','RIGHT'):raise ValueError('Invalid lead-in direction')
                 if not 45<=p.get('lead_label_angle',60)<=75:raise ValueError('A/D编号轴线角须在45～75度之间')
@@ -222,8 +240,9 @@ class AirportScene:
         if not isinstance(d.get('generated_overrides'),dict):raise ValueError('Invalid automatic marking overrides')
         for key,override in d['generated_overrides'].items():
             if not key.startswith('AUTO:') or not isinstance(override,dict):raise ValueError('Invalid automatic marking identity')
-            for field in ('dx','dy','rotation'):
+            for field in ('dx','dy','rotation','mandatory_station'):
                 if field in override:finite(override[field],field)
+            if override.get('mandatory_direction',1) not in (-1,1):raise ValueError('Invalid mandatory marking direction')
             if 'scale' in override:finite(override['scale'],'generated marking scale',0,positive=True)
             if 'hidden' in override and type(override['hidden']) is not bool:raise ValueError('hidden must be boolean')
             props=override.get('props',{})
@@ -234,19 +253,34 @@ class AirportScene:
         __import__('model20').validate(self)
 
     @contextmanager
-    def transaction(self,label):
+    def transaction(self,label,*,location_only=False):
         if self._transaction_depth:
             self._transaction_depth+=1
             try:yield
             finally:self._transaction_depth-=1
             return
         old=copy.deepcopy(self.data)
+        if location_only:
+            try:
+                yield
+            except Exception:
+                self.data=old;self.changed_oids=None;self.changed_rest=True
+                raise
+            if self.data!=old:
+                self.revision+=1
+                self.changed_oids=None;self.changed_rest=True
+                self.past.append((label,old))
+                self.past=self.past[-80:]
+                self.future.clear()
+                if self.on_commit:self.on_commit(self)
+            return
         self._route_cache=None;self._cross_cache=None
         __import__('workspace20_18').invalidate_scene(self)
         self._transaction_depth=1
         try:
             yield
             __import__('workspace20_18').invalidate_scene(self)
+            __import__('project10').normalize_detached_rapid_exits(self)
             __import__('roads13').reconcile(self)
             __import__('roads13').refresh_zebra(self)
             __import__('rules13').sync_marks(self)
@@ -262,15 +296,18 @@ class AirportScene:
         except Exception:
             self.data=old
             self._route_cache=None;self._cross_cache=None
+            self.changed_oids=None;self.changed_rest=True
             raise
         finally:
             self._transaction_depth=0
             __import__('workspace20_18').invalidate_scene(self)
         if self.data!=old:
             self.revision+=1
+            self.changed_oids=None;self.changed_rest=True
             self.past.append((label,old));self.past=self.past[-80:];self.future.clear()
+            if self.on_commit:self.on_commit(self)
 
-    def move_generated_signs(self, changes):
+    def move_generated_signs(self, changes, *, fixed_pose=True):
         """Commit a rigid generated sign transform without rebuilding route topology."""
         if any(not oid.startswith('AUTO:') or
                set(pose)!={'dx','dy','rotation'} or
@@ -285,19 +322,29 @@ class AirportScene:
         if not self._transaction_depth:
             old = copy.deepcopy(self.data)
         for oid,pose in changes.items():
-            current.setdefault(oid,{}).update(pose,sign_fixed_pose=True)
+            override=current.setdefault(oid,{})
+            override.update(pose)
+            if fixed_pose:
+                override['sign_fixed_pose']=True
         if not self._transaction_depth:
             self.revision += 1
             self.past.append(('移动或旋转自动标识',old))
             self.past = self.past[-80:]
             self.future.clear()
+            if self.on_commit:self.on_commit(self)
 
     def undo(self):
         if not self.past:return False
-        label,data=self.past.pop();self.future.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1;return True
+        label,data=self.past.pop();self.future.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1
+        self.changed_oids=None;self.changed_rest=True
+        if self.on_commit:self.on_commit(self)
+        return True
     def redo(self):
         if not self.future:return False
-        label,data=self.future.pop();self.past.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1;return True
+        label,data=self.future.pop();self.past.append((label,copy.deepcopy(self.data)));self.data=data;self.revision+=1
+        self.changed_oids=None;self.changed_rest=True
+        if self.on_commit:self.on_commit(self)
+        return True
 
     def create_asset(self,kind,name,points,**props):
         aid='A-'+uuid.uuid4().hex[:10]
@@ -330,7 +377,11 @@ class AirportScene:
                 from curve_model import sync_authoring
                 sync_authoring(a,points)
                 a['points']=copy.deepcopy(points)
-            if props:a['props'].update(copy.deepcopy(props))
+            if props:
+                if (a['kind']=='MARKING' and a['props'].get('mark_type') in ('HOLD_A','HOLD_B')
+                        and 'width' in props and props['width']!=a['props'].get('width')):
+                    a['props']['hold_width_manual']=True
+                a['props'].update(copy.deepcopy(props))
             if a['props'].get('deice_layout12'):a['points']=__import__('deice12').layout(self,a)['pavement']
             if a['kind']=='STAND':
                 p=a['props'];parent=p.get('entry_asset')
@@ -452,7 +503,12 @@ class AirportScene:
         from pavement_geometry import crossings
         junction=next((x for x in crossings(self) if x['id']==junction_id),None)
         if junction is None:raise ValueError('Junction no longer exists; refresh after moving its roads')
-        with self.transaction('编辑岔路口引导线'):
+        radius_only=bool(settings) and settings.keys()<={'guide_radii','surface_radii'}
+        if radius_only:
+            for radii in settings.values():
+                for radius in radii.values():
+                    finite(radius,'junction radius',0,positive=True)
+        with self.transaction('编辑岔路口引导线',location_only=radius_only):
             data=self.data['junctions'].setdefault(junction_id,dict(assets=junction['assets'],radius=25.,guides={}))
             data.update(copy.deepcopy(settings))
 
@@ -611,15 +667,17 @@ class AirportScene:
         temp=target.with_name(target.name+'.tmp')
         text=json.dumps(self.data,ensure_ascii=False,indent=2,allow_nan=False)
         payload=text.encode('utf-8')
-        if self.data.get('bitmap_layers') and len(payload)>20_000_000:
-            raise ValueError('带位图的工程超过 20 MB，请减少底图或缩小图片。')
+        if len(payload)>MAX_PROJECT_BYTES:
+            raise ValueError('工程文件超过 110 MB，请减少底图或缩小图片。')
         temp.write_bytes(payload);temp.replace(target)
 
     @classmethod
     def load(cls,path):
         path=Path(path)
-        if path.stat().st_size>20_000_000:raise ValueError('Scene exceeds 20 MB input budget')
-        return cls(json.loads(path.read_text(encoding='utf-8-sig')))
+        if path.stat().st_size>MAX_PROJECT_BYTES:raise ValueError('Scene exceeds 110 MB input budget')
+        scene=cls(json.loads(path.read_text(encoding='utf-8-sig')))
+        __import__('project10').normalize_detached_rapid_exits(scene)
+        return scene
 
     @classmethod
     def demo(cls):

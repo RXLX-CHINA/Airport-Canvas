@@ -3,6 +3,7 @@ import copy
 import json
 import math
 from pathlib import Path
+from interface_language import APPROACH_LEVELS
 import qt_compat as tk
 from qt_compat import ttk,filedialog,messagebox
 from PIL import Image,ImageDraw
@@ -52,7 +53,7 @@ class EditorApp(BaseApp):
         menu=tk.Menu(self);self.config(menu=menu);fm=tk.Menu(menu,tearoff=False);menu.add_cascade(label='文件',menu=fm)
         for title,cmd in [('新建 Ctrl+N',self.new),('打开 Ctrl+O',self.open),('保存 Ctrl+S',self.save),('另存为',lambda:self.save(True)),('导入旧版 JSON',self.import_legacy),('导出 PNG',lambda:self.export('png')),('导出 SVG',lambda:self.export('svg')),('导出分层 PSD',lambda:self.export('psd')),('导出分层 PDF',lambda:self.export('pdf')),('导出分层 PPTX',lambda:self.export('pptx')),('导出灯光 GIF',lambda:self.export('gif')),('导出审阅报告',self.export_report),('退出',self.close)]:fm.add_command(label=title,command=cmd)
         edit=tk.Menu(menu,tearoff=False);menu.add_cascade(label='编辑',menu=edit)
-        for title,cmd in [('撤销 Ctrl+Z',self.undo),('重做 Ctrl+Y',self.redo),('切分路线',self.split_selected),('删除',self.delete_selected),('操纵矩阵',self.movement_matrix),('运行情景',self.edit_scenario),('项目坐标基准',self.project_settings)]:edit.add_command(label=title,command=cmd)
+        for title,cmd in [('撤销 Ctrl+Z',self.undo),('重做 Ctrl+Y',self.redo),('切分路线',self.split_selected),('删除',self.delete_selected),('操纵矩阵',self.movement_matrix),('运行情景',self.edit_scenario),('机场整体参数',self.project_settings)]:edit.add_command(label=title,command=cmd)
         review=tk.Menu(menu,tearoff=False);menu.add_cascade(label='审阅',menu=review);review.add_command(label='打开独立审阅窗口',command=self.open_review);review.add_command(label='规范来源与覆盖',command=self.coverage)
         helpmenu=tk.Menu(menu,tearoff=False);menu.add_cascade(label='帮助',menu=helpmenu);helpmenu.add_command(label='绘图操作说明',command=self.help)
         header=tk.Frame(self,bg='#1b3048',height=44);header.pack(fill='x');header.pack_propagate(False)
@@ -153,7 +154,7 @@ class EditorApp(BaseApp):
     def pick(self,p,paths_only=False):
         if not paths_only:
             for aid,a in reversed(list(self.scene.assets.items())):
-                if a['kind']!='MARKING':continue
+                if a['kind']!='MARKING' or not self.can_edit_object(aid):continue
                 if CATALOG[a['props']['mark_type']]['mode']=='AREA' and g.inside(p,a['points']):return 0,aid,0,p
                 for e in primitives(a):
                     if e['type']=='text' and g.distance(e['points'][0],p)<max(7/self.zoom,e['size']*1.5):return 0,aid,0,p
@@ -165,7 +166,7 @@ class EditorApp(BaseApp):
         self.canvas.focus_set()
         p=self.world(e.x,e.y)
         if self.mode=='JUNCTION':
-            options=[j for j in crossings(self.scene) if g.distance(j['point'],p)<max(30,16/self.zoom)]
+            options=[j for j in crossings(self.scene) if self.can_edit_object(j['id']) and g.distance(j['point'],p)<max(30,16/self.zoom)]
             if options:self.select(min(options,key=lambda j:g.distance(j['point'],p))['id'])
             else:self.status.set('此处没有可编辑的道面交汇点；可先让路线相交或使用连接曲线。')
             return
@@ -229,8 +230,11 @@ class EditorApp(BaseApp):
             pts=copy.deepcopy(self.points)
             if is_mark:
                 if spec['mode']=='POINT':pts=[pts[0],[pts[0][0]+10,pts[0][1]]]
-                self.selection=self.scene.create_marking(mode[5:],pts)
-            else:self.selection=self.scene.create_asset(mode,NAMES[mode]+' '+str(len(self.scene.assets)+1),pts)
+                values=getattr(self,'_draft_values11',{}) if getattr(self,'_draft11',None)==mode else {}
+                self.selection=self.scene.create_marking(mode[5:],pts,**values)
+            else:
+                values=getattr(self,'_draft_values11',{}) if getattr(self,'_draft11',None)==mode else {}
+                self.selection=self.scene.create_asset(mode,NAMES[mode]+' '+str(len(self.scene.assets)+1),pts,**values)
             self.points=[];self.route_preview=None
             if not self.repeat.get():self.mode='SELECT';self.canvas.configure(cursor='arrow')
             self.refresh()
@@ -266,10 +270,19 @@ class EditorApp(BaseApp):
                 control=ttk.Frame(parent)
                 for choice in choices:
                     ttk.Radiobutton(control,text={'GUIDED':'有引导','UNGUIDED':'无引导'}.get(choice,choice),value=choice,variable=var,command=self.apply_properties).pack(anchor='w')
+            elif kind=='color':
+                from qt_widgets21 import colorchooser
+                def choose():
+                    color=colorchooser.askcolor(var.get(),parent=parent)[1]
+                    if color:
+                        var.set(color)
+                        control.configure(text=color)
+                        self.apply_properties()
+                control=ttk.Button(parent,text=var.get(),command=choose)
             elif choices:
                 control=ttk.Combobox(parent,textvariable=var,values=choices,state='readonly',width=15);control.bind('<<ComboboxSelected>>',lambda e:self.apply_properties())
             else:control=ttk.Entry(parent,textvariable=var,width=17);control.bind('<Return>',lambda e:self.apply_properties());control.bind('<FocusOut>',lambda e:self.apply_properties())
-        control.grid(row=row,column=1,sticky='ew',pady=4);self.editor_vars[key]=(var,kind)
+        control.grid(row=row,column=1,sticky='ew',pady=4);self.editor_vars[key]=(var,'text' if kind=='color' else kind)
         return control
 
     def update_inspector(self):
@@ -311,10 +324,20 @@ class EditorApp(BaseApp):
                 if entry['shape']=='aim':self.property_field(style,'lda','可用着陆距 m',p.get('lda',2400))
             elif a['kind'] in PATH_KINDS:
                 for key,label,default in [('width','道面宽度 m',18),('shoulder','每侧道肩 m',0),('fillet_radius','道面圆角 m',25),('turn_radius','路口转弯 m',25)]:self.property_field(style,key,label,p.get(key,default))
+                if a['kind'] in ('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE'):
+                    from pavement_geometry import DEFAULT_WIDEN_RATIO,DEFAULT_WIDEN_TAPER
+                    self.property_field(style,'keep_taxiway_type','始终不变为机坪滑行道',
+                                        p.get('keep_taxiway_type',False),'bool')
+                    self.property_field(style,'auto_junction_widen','自动拓宽滑行道交汇处',
+                                        p.get('auto_junction_widen',True),'bool')
+                    self.property_field(style,'junction_widen_ratio','拓宽比例（自动宽度的 %）',
+                                        p.get('junction_widen_ratio',DEFAULT_WIDEN_RATIO))
+                    self.property_field(style,'junction_widen_taper','拓宽过渡长度 m（0 自动）',
+                                        p.get('junction_widen_taper',DEFAULT_WIDEN_TAPER))
                 for key,label,default in [('auto_markings','自动道面标记',True),('center_visible','显示中线',True),('edges_visible','显示边线',True),('shoulder_markings','道肩条带',False)]:self.property_field(style,key,label,p.get(key,default),'bool')
                 if a['kind']=='RUNWAY':
                     for end,title in [('a','A端'),('b','B端')]:
-                        ef=self.section(title+' 跑道标记');self.property_field(ef,'label_'+end,'号码',p.get('label_'+end,'09'),'text');self.property_field(ef,'level_'+end,'进近类别',p.get('level_'+end,'1'),'text',['v','0','1','2','3']);self.property_field(ef,'displaced_'+end,'入口内移 m',p.get('displaced_'+end,0));self.property_field(ef,'lda_'+end,'LDA m',p.get('lda_'+end))
+                        ef=self.section(title+' 跑道标记');self.property_field(ef,'label_'+end,'号码',p.get('label_'+end,'09'),'text');self.property_field(ef,'level_'+end,'进近类别',p.get('level_'+end,'1'),'text',APPROACH_LEVELS);self.property_field(ef,'displaced_'+end,'入口内移 m',p.get('displaced_'+end,0));self.property_field(ef,'lda_'+end,'LDA m',p.get('lda_'+end))
                     for key,label in [('show_numbers','号码'),('show_thresholds','入口条纹'),('show_aimpoints','瞄准点'),('show_tdz','接地带')]:self.property_field(style,key,label,p.get(key,True),'bool')
                 if a['kind']=='STAND':
                     self.property_field(style,'guidance','引导方式',p.get('guidance','GUIDED'),'radio',['GUIDED','UNGUIDED']);self.property_field(style,'stop_reference','停止点参考',p.get('stop_reference','NOSEWHEEL'),'text',['NOSEWHEEL','LEFT_SEAT'])
@@ -381,13 +404,31 @@ class EditorApp(BaseApp):
         settings=self.scene.data.get('junctions',{}).get(jid,{})
         section=self.section('路口设置');ttk.Label(section,text=' × '.join(routes[k]['name'] for k in j['assets']),wraplength=240).grid(row=0,column=0,columnspan=2,sticky='w',pady=5)
         self.property_field(section,'radius','转弯半径 m',settings.get('radius',25))
+        if all(routes[aid]['kind'] in ('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE') for aid in j['assets']):
+            from interface_language import tr
+            widening=self.section('交汇拓宽')
+            choices=[tr('跟随绘制预设'),tr('关闭'),*(routes[aid]['name']+' ['+aid+']' for aid in j['assets'])]
+            self._widen_choices=dict(zip(choices,('AUTO','OFF','1','2')))
+            selected=next((label for label,key in self._widen_choices.items()
+                           if key==settings.get('widen_main','AUTO')),choices[0])
+            self.property_field(widening,'widen_main',tr('拓宽主线'),selected,'text',choices)
+            for key,label,default in (
+                    ('widen_left','左侧增加宽度 m（-1 自动）',-1.),
+                    ('widen_right','右侧增加宽度 m（-1 自动）',-1.),
+                    ('widen_taper','过渡长度 m（0 自动）',0.)):
+                self.property_field(widening,key,tr(label),settings.get(key,default))
         straights=self.section('直行引导线')
         for i,aid in enumerate(j['assets']):self.property_field(straights,'straight_'+str(i),routes[aid]['name'],settings.get('straight_'+str(i),True),'bool')
         turns=self.section('转弯引导线')
-        for a in (-1,1):
-            for b in (-1,1):
-                key=f'{a}:{b}';label=f'{routes[j["assets"][0]]["name"]} {"起点" if a<0 else "终点"} ↔\n{routes[j["assets"][1]]["name"]} {"起点" if b<0 else "终点"}'
-                self.property_field(turns,'guide_'+key,label,settings.get('guides',{}).get(key,True),'bool')
+        from junction_radius_edit import editable_guides
+        for number,guide in enumerate(editable_guides(self.scene,j),1):
+            key=guide['key']
+            self.property_field(turns,'guide_'+key,f'{number} · {guide["radius"]:.1f} m',
+                                settings.get('guides',{}).get(key,True),'bool')
+        for guide in turn_guides(self.scene,j,visible_only=False):
+            if 'radius' not in guide:
+                key=guide['key']
+                self.property_field(turns,'guide_'+key,guide['label'],settings.get('guides',{}).get(key,True),'bool')
         ttk.Button(self.property_body,text='显示全部转弯',command=lambda:self.all_junction_guides(True)).pack(fill='x',padx=8,pady=4)
         ttk.Button(self.property_body,text='隐藏全部转弯',command=lambda:self.all_junction_guides(False)).pack(fill='x',padx=8,pady=4)
         ttk.Label(self.property_body,text='这些开关只改变图上的引导线；\n不会删除道面，也不自动改变通行许可。',wraplength=255,padding=10).pack(fill='x')

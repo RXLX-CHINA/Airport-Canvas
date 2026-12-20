@@ -21,7 +21,7 @@ class Editor19(Editor18):
         frame=ttk.Frame(self.tool_body);frame.pack(fill='x',before=self.tool_body.winfo_children()[0],padx=4,pady=5)
         ttk.Label(frame,text='搜索绘制工具').pack(anchor='w');self.tool_search19=tk.StringVar();entry=ttk.Entry(frame,textvariable=self.tool_search19);entry.pack(fill='x');self.tool_search19.trace_add('write',lambda *a:self.filter_tools19())
         content=self._palette_groups11[0][2]
-        for mode,label in [('REMOTE_STAND','远机位'),('AUX_STAND19','辅助机位引导线＋编号'),('HANGAR19','机库／带屋顶机位'),('TERMINAL19','航站楼主体'),('OTHER_BUILDING19','其他建筑'),('PIER19','从主体边缘挤出指廊'),('BRIDGE19','从指廊边缘挤出廊桥'),('BRIDGES19','指廊等距生成廊桥'),('NUMBER_BRIDGES19','廊桥顺序编号'),('ENHANCED19','指定长度增强中线')]:
+        for mode,label in [('REMOTE_STAND','远机位'),('GA_STAND','通航机场机位'),('HELI_STAND','直升机坪（带引入线）'),('AUX_STAND19','辅助机位引导线＋编号'),('HANGAR19','机库／带屋顶机位'),('TERMINAL19','航站楼主体'),('OTHER_BUILDING19','其他建筑'),('PIER19','从主体边缘挤出指廊'),('BRIDGE19','从指廊边缘挤出廊桥'),('BRIDGES19','指廊等距生成廊桥'),('NUMBER_BRIDGES19','廊桥顺序编号'),('ENHANCED19','指定长度增强中线')]:
             b=ttk.Button(content,text=label,style='Item11.TButton',command=lambda m=mode:self.set_mode(m));b.pack(fill='x',pady=1);self.tool_buttons[mode]=b;self.tip11(b,label)
         from qt_core21 import C,G
         icon=G.QPixmap(24,24)
@@ -72,8 +72,10 @@ class Editor19(Editor18):
             for oid in self.tree.get_children(parent):all_ids.append(oid);walk(oid)
         walk();keep=set()
         for oid in all_ids:
+            if not query:
+                keep.add(oid);continue
             label=str(self.tree.item(oid,'text'))+' '+str(self.tree.item(oid,'values'))
-            if not query or query in label.casefold():
+            if query in label.casefold():
                 keep.add(oid);parent=self.tree.parent(oid)
                 while query and parent:keep.add(parent);self.tree.item(parent,open=True);parent=self.tree.parent(parent)
         for oid in all_ids:self.tree.set_hidden(oid,oid not in keep)
@@ -86,13 +88,26 @@ class Editor19(Editor18):
             if self._prefab19=='REMOTE_STAND':
                 p['has_bridge']=False
                 for field in ('work_zone_left','work_zone_right'):p.setdefault(field,WORK_ZONES59[0])
+            elif self._prefab19=='GA_STAND':
+                from stand13 import ga_stand_props
+                p.update(ga_stand_props())
+            elif self._prefab19=='HELI_STAND':
+                from stand13 import helicopter_stand_props
+                p.update(helicopter_stand_props())
+                p.update(aircraft_span=12.,aircraft_length=12.)
             elif not self._prefab19:
                 p.setdefault('work_zone',WORK_ZONES59[0])
                 p.setdefault('work_zone_bridge_side',NO_WORK_ZONE)
         if mode=='STAND' and self._prefab19=='HANGAR19':p.update(hangar19=True,has_bridge=False)
         return p
+    def highlight_tool(self,mode=None):
+        active=mode or self.mode
+        if active=='STAND':
+            active=self._prefab19 or active
+        return super().highlight_tool(active)
+
     def set_mode(self,mode):
-        self._custom19=None;self._anchor19=None;self._polygon19=[];self._label_drag19=None;self._prefab19=mode if mode in ('AUX_STAND19','HANGAR19','REMOTE_STAND') else None
+        self._custom19=None;self._anchor19=None;self._polygon19=[];self._label_drag19=None;self._prefab19=mode if mode in ('AUX_STAND19','HANGAR19','REMOTE_STAND','GA_STAND','HELI_STAND') else None
         if mode in CUSTOM:
             super().set_mode('SELECT');self.mode=mode;self._custom19=mode;self._draft11=None;self.update_inspector();self.redraw();return
         return super().set_mode('STAND' if self._prefab19 else mode)
@@ -128,7 +143,10 @@ class Editor19(Editor18):
             try:
                 for key in ('auxiliary','show_safety','stand_support','hangar19'):self.hide_field11('_draft_'+key)
                 sec=self.section('预制组成')
-                for key,label in [('auxiliary','辅助机位虚线'),('show_safety','机位安全线'),('stand_support','作业区与轮挡区'),('hangar19','机库屋顶')]:self.property_field(sec,'_draft_'+key,label,self._draft_values11.get(key,False),'bool')
+                if self._prefab19=='GA_STAND':
+                    self.property_field(sec,'_draft_show_safety','显示机位线框',self._draft_values11.get('show_safety',True),'bool')
+                elif self._prefab19!='HELI_STAND':
+                    for key,label in [('auxiliary','辅助机位虚线'),('show_safety','机位安全线'),('stand_support','作业区与轮挡区'),('hangar19','机库屋顶')]:self.property_field(sec,'_draft_'+key,label,self._draft_values11.get(key,False),'bool')
             finally:self._inspector_busy=False
             self.ensure_book15().actions(self.property_body);self._book15.tidy()
         if not a:return
@@ -172,16 +190,27 @@ class Editor19(Editor18):
         tolerance=18/max(.001,self.zoom)
         candidates=[]
         margin=width/2+.5
-        for pier in terminal.buildings(self.scene):
-            if pier['props']['building_role19']!='PIER':continue
-            for index,length in terminal.eligible_edges(self.scene,pier):
-                if length<width+2:continue
-                start,end,_,_=terminal.frame(pier,index)
-                distance,station,_=g.project([start,end],q)
-                if distance<=tolerance:
-                    station=max(margin,min(length-margin,station))
-                    point=g.at([start,end],station)[0]
-                    candidates.append((g.distance(point,q),pier['id'],index,station,point))
+        scene=self.scene
+        cache=getattr(self,'_bridge_edges19',None)
+        key=(scene,scene.revision,id(scene.data))
+        if cache is None or cache[0]!=key:
+            edges=[]
+            for pier in terminal.buildings(scene):
+                if pier['props']['building_role19']!='PIER':continue
+                for index,length in terminal.eligible_edges(scene,pier):
+                    start,end,_,_=terminal.frame(pier,index)
+                    edges.append((pier['id'],index,length,start,end))
+            cache=self._bridge_edges19=(key,edges)
+        for aid,index,length,start,end in cache[1]:
+            if length<width+2:continue
+            if not (min(start[0],end[0])-tolerance<=q[0]<=max(start[0],end[0])+tolerance
+                    and min(start[1],end[1])-tolerance<=q[1]<=max(start[1],end[1])+tolerance):
+                continue
+            distance,station,_=g.project([start,end],q)
+            if distance<=tolerance:
+                station=max(margin,min(length-margin,station))
+                point=g.at([start,end],station)[0]
+                candidates.append((g.distance(point,q),aid,index,station,point))
         return min(candidates,default=None)
 
     def preview19(self,q):
@@ -207,7 +236,13 @@ class Editor19(Editor18):
                 a=self.scene.assets[aid]
                 length,shear=terminal.extrusion(a,index,station,q,getattr(self,'_extrusion_shift19',False))
                 width=float(self.values19['pier_width' if mode=='PIER19' else 'bridge_width'])
-                pts=terminal.quad(a,index,station,width,length,shear)
+                if length<=1e-6:return
+                if mode=='PIER19':
+                    try:pts=terminal.pier_footprint(self.scene,a,index,station,width,length,shear)
+                    except ValueError as exc:
+                        self.status.set(str(exc))
+                        return
+                else:pts=terminal.quad(a,index,station,width,length,shear)
             elif mode=='ENHANCED19':
                 hit=self.fast_hit18(q)
                 if hit:
@@ -248,7 +283,7 @@ class Editor19(Editor18):
                         width=float(self.values19['pier_width' if mode=='PIER19' else 'bridge_width'])
                         extrude=terminal.extrude_pier if mode=='PIER19' else terminal.extrude_bridge
                         self.selection=extrude(self.scene,aid,index,station,width,length,shear)
-                        self.set_mode('SELECT');self.refresh()
+                        self.finish_extrusion19([self.selection])
                 elif mode=='BRIDGES19':
                     a=self.building_at19(q,'PIER')
                     if a:self.selection=a['id'];self.preview_bridges19()
@@ -269,15 +304,33 @@ class Editor19(Editor18):
         return super().click(e)
     def building_at19(self,q,role):
         from geometry11 import Point,polygon
-        return next((a for a in reversed(terminal.buildings(self.scene)) if a['props']['building_role19']==role and polygon(a['points']).covers(Point(q))),None)
+        return next((a for a in reversed(terminal.buildings(self.scene)) if a['props']['building_role19']==role and self.can_edit_object(a['id']) and polygon(a['points']).covers(Point(q))),None)
     def preview_bridges19(self):
         try:
             snapshot=AirportScene(copy.deepcopy(self.scene.data));ids=terminal.bridges(snapshot,self.selection,int(self.values19['bridge_count']),float(self.values19['bridge_width']),float(self.values19['bridge_length']));self.canvas.delete('preview19')
             for aid in ids:self.canvas.create_polygon(*[v for p in snapshot.assets[aid]['points'] for v in self.screen(p)],fill='',outline='#008da8',width=2,tags='preview19')
             self.status.set(f'{len(ids)} 座廊桥通过重叠检查；点击确认生成')
         except (ValueError,KeyError) as exc:self.status.set(str(exc))
+    def finish_extrusion19(self, ids):
+        if getattr(self,'_rendered_scene50',None) is not self.scene:
+            self.set_mode('SELECT')
+            self.refresh()
+            return
+        # Present the committed geometry while the dependent layers are rebuilt.
+        fresh=set(ids)
+        additions=[item for item in terminal.items(self.scene, building_ids=fresh)
+                   if item['oid'] in fresh]
+        self.render_items=[*self.render_items,*additions]
+        self.set_mode('SELECT')
+        self.schedule_frame()
+        self.schedule_audit()
+        self.update_title()
+
     def commit_bridges19(self):
-        try:terminal.bridges(self.scene,self.selection,int(self.values19['bridge_count']),float(self.values19['bridge_width']),float(self.values19['bridge_length']));self.set_mode('SELECT');self.refresh()
+        try:
+            ids=terminal.bridges(self.scene,self.selection,int(self.values19['bridge_count']),
+                                float(self.values19['bridge_width']),float(self.values19['bridge_length']))
+            self.finish_extrusion19(ids)
         except (ValueError,KeyError) as exc:self.status.set(str(exc))
     def finish_polygon19(self,e=None):
         if self._custom19 not in ('TERMINAL19','OTHER_BUILDING19') or self.values19['shape']!='CUSTOM':return
@@ -319,7 +372,14 @@ class Editor19(Editor18):
         if self._label_drag19:
             d=self._label_drag19;self._label_drag19=None;self.canvas.delete('label_preview19')
             if d['candidate'] is not None:
-                try:__import__('styles19').move_label(self.scene,d['aid'],d['candidate']);self.refresh()
+                try:
+                    mark=self.scene.assets.get(d['aid']) or self.auto_assets.get(d['aid'])
+                    __import__('styles19').move_label(self.scene,d['aid'],d['candidate'],mark)
+                    if mark and mark['props']['mark_type']=='LOCATION':
+                        self.update_title()
+                        self.schedule_frame()
+                        self.schedule_audit()
+                    else:self.refresh()
                 except (ValueError,KeyError) as exc:self.status.set(str(exc))
             return
         transform=getattr(self,'_transform14',None) or getattr(self,'_object_drag11',None)
@@ -345,7 +405,7 @@ class Editor19(Editor18):
         if self._color17:
             self.canvas.delete('runway_labels19')
             for a in self.scene.assets.values():
-                if a['kind']=='RUNWAY':
+                if a['kind']=='RUNWAY' and self.can_edit_object(a['id']):
                     for i,end in [(0,'a'),(-1,'b')]:
                         x,y=self.screen(a['points'][i]);self.canvas.create_text(x,y-16,text='RWY '+a['props'].get('label_'+end,''),fill='#173446',font=('Segoe UI',11,'bold'),tags='runway_labels19')
             self.canvas.tag_raise('view_mode18')

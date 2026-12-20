@@ -1,8 +1,42 @@
+# ---- Python ----
 __pycache__/
 *.py[cod]
 .venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- Build / packaging output (Nuitka, Inno Setup, release staging) ----
 build/
 release/
+dist/
+*.build/
+*.dist/
+*.onefile-build/
+nuitka-crash-report.xml
+
+# ---- Runtime files written by the app ----
 *.log
 *.aci
-.pytest_cache/
+*.autosave.ACP
+src/airport_canvas/config/
+
+# ---- Local tools and assistant workspaces ----
+.agents/
+.claude/
+Claude outputs/
+
+# ---- Promo material and unrelated local files ----
+promo/
+CNAV-Mock-Exam*.html
+
+# ---- OS / editor clutter ----
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

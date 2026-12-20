@@ -87,6 +87,42 @@ def holding_locations(scene):
                 auto_signs=p.get('auto_signs',True),code_letter=p.get('code_letter','C'),status='UNVERIFIED'))
     return result
 
+def mandatory_axis(scene,mark):
+    if 'mandatory_side21_2' not in mark['props']:return None
+    owner=mark['owner']
+    movement=scene.movements.get(owner)
+    if movement and movement.get('legacy_attachment'):
+        return next((a['points'] for side in ('from','to')
+                     if (a:=scene.assets[movement[side]['asset']])['kind']!='RUNWAY'),None)
+    if movement:return scene.movement_path(owner)
+    asset=scene.assets.get(owner)
+    return asset['points'] if asset else None
+
+
+def move_mandatory(scene,mark,target):
+    path=mandatory_axis(scene,mark)
+    if not path or len(path)<2:return False
+    p=mark['props']
+    u=g.unit(mark['points'][0],mark['points'][-1])
+    cross=p['mandatory_side21_2']*((p['mandatory_width21_2']-2*TAXI_MARKING_EDGE_CLEARANCE)/4+1.075/2)
+    center=[target[0]+cross*u[1],target[1]-cross*u[0]]
+    station=g.project(path,center)[1]
+    origin=mark['points'][0]
+    current=[origin[0]+cross*u[1],origin[1]-cross*u[0]]
+    _,tangent=g.at(path,g.project(path,current)[1])
+    group=mark['id'].rsplit(':',1)[0]
+    with scene.transaction('移动强制性指令标志'):
+        overrides=scene.data['generated_overrides']
+        override=overrides.setdefault(group+':-1',{})
+        override.update(mandatory_station=station,
+                        mandatory_direction=1 if sum(x*y for x,y in zip(tangent,u))>=0 else -1)
+        for suffix in ('-1','0','1'):
+            stored=overrides.get(group+':'+suffix,{})
+            for field in ('dx','dy','rotation','scale','editable_nodes'):
+                stored.pop(field,None)
+    return True
+
+
 def fit_mandatory(mark):
     p=mark['props']
     if 'mandatory_width21_2' not in p:return
@@ -116,8 +152,24 @@ def fit_mandatory(mark):
     mark['points']=[anchor,[anchor[k]+u[k]*10 for k in (0,1)]]
 
 
-def generated_markings(scene,apply_overrides=True):
+REMOVABLE_RUNWAY_MARKS = frozenset(('MANDATORY','TWY_ENHANCED'))
+
+
+def remove_runway_instruction_markings(scene):
+    ids=[aid for aid,asset in scene.assets.items()
+         if asset['kind']=='MARKING' and asset['props']['mark_type'] in REMOVABLE_RUNWAY_MARKS]
+    with scene.transaction('去除强制性指令标识和增强型中线'):
+        for aid in ids:scene.delete(aid)
+        scene.data['meta']['suppress_runway_instruction_markings']=True
+
+
+def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
+    import frame_parallel
+    # Direction/location sign layout reads only the scene: build it in a worker.
+    directions_job=(frame_parallel.submit(frame_parallel.task_directions,frame_parallel.lite(scene.data))
+                    if frame_parallel.worth(scene) else None)
     result={}
+    lead_crossings=None
     def add(owner,key,pts,suffix='',**p):
         a=synthetic(owner,key,pts,suffix,**p);result[a['id']]=a;return a
     for aid,a in scene.assets.items():
@@ -126,41 +178,85 @@ def generated_markings(scene,apply_overrides=True):
             result.update(runway_components(a))
         elif a['kind']=='STAND' and p.get('auto_markings',True):
             length=g.length(pts);u=g.unit(pts[0],pts[-1]);q=pts[-1]
+            if p.get('helicopter_stand'):
+                from stand15 import rounded_lead
+                lead=rounded_lead(a)
+                if stand_designs is not None:stand_designs[aid]={'paths':[{'points':lead}]}
+                add(aid,'LEAD_IN',lead,'HELIPAD_LEAD_IN',line_width=max(.15,p.get('lead_width',.15)))
+                add(aid,'HELIPAD',[q,[q[k]+u[k]*10 for k in (0,1)]],'HELIPAD',
+                    width=p.get('aircraft_span',12),number=p.get('stand_number') or a['name'])
+                continue
             from stand_profiles import lead_design
             design=lead_design(a,scene)
+            if stand_designs is not None:
+                stand_designs[aid]=design
             from stand10 import bridge
             result.update(bridge(a,scene))
             from stand13 import support
             result.update(support(scene,a))
+            if lead_crossings is None:
+                from stand15 import LeadCrossings
+                lead_crossings=LeadCrossings(scene)
+            if not p.get('closed'):
+                for suffix,path,toward_stand,crossing in lead_crossings.curves(a,design.get('full_paths15',())):
+                    guide=add(aid,'LEAD_IN',path,suffix,line_width=max(.15,p.get('lead_width',.15)),
+                              lead_crossing_hidden=not crossing['visible'])
+                    guide['lead_crossing']=crossing
+                    if (crossing['visible'] and toward_stand and p.get('crossing_stand_numbers',True)
+                            and p.get('show_number',True) and not p.get('ga_stand')):
+                        origin,direction=g.at(path,g.length(path)*.5)
+                        add(aid,'STAND_NUMBER',[origin,[x+10*u for x,u in zip(origin,direction)]],
+                            'CROSS_NUMBER:'+suffix,text=p.get('stand_number') or a['name'],
+                            text_height=p.get('number_height',4.),rectangular_number=p.get('lead_type')=='ICAO')
+            arrow=p.get('lead_type')=='ICAO'
             for part in design['paths']:
                 suffix='LEAD_IN' if part['key']=='ALIGN' else 'LEAD_BRANCH:'+part['key']
-                add(aid,'LEAD_IN',part['points'],suffix,line_width=max(.15,p.get('lead_width',.15)),dash=2 if p.get('auxiliary',False) else None,gap=2)
-            if p.get('show_number',True):
+                add(aid,'LEAD_IN',part['points'],suffix,line_width=max(.15,p.get('lead_width',.15)),dash=2 if p.get('auxiliary',False) else None,gap=2,icao_arrow=arrow)
+                arrow=False
+            from stand13 import preset_polygon
+            extra_types={'lead':'LEAD_IN','combined_lead':'LEAD_IN','icao_aux_lead':'ICAO_AUX_LEAD','work':'WORK_WAIT',
+                         'temporary':'TEMP_WAIT','bridge':'BRIDGE_COMPOSITE','pushback':'PUSHBACK',
+                         'aircraft_safety':'STAND_SAFETY'}
+            for key in p.get('preset_shapes',{}):
+                family,separator,_=key.partition(':')
+                if separator and family in extra_types:
+                    mark=add(aid,extra_types[family],preset_polygon(a,key,[]),'CUSTOM:'+key,
+                             line_width=.15 if family.endswith('lead') or family=='pushback' else .1,stand_part=True)
+                    if family=='aircraft_safety':
+                        mark['name']=key.partition(':')[2]
+                        mark['props'].update(aircraft_safety_variant=True,dash=1.5,gap=1.)
+            if p.get('show_number',True) and not p.get('ga_stand'):
                 for i,n in enumerate(design['numbers']):
                     origin=n['point'];direction=n['direction']
-                    add(aid,'STAND_NUMBER',[origin,[origin[k]+direction[k]*10 for k in (0,1)]],'STAND_NUMBER' if i==0 else 'STAND_NUMBER:'+str(i),text=p.get('stand_number') or a['name'],text_height=p.get('number_height',4.),text_rotation_offset=n['text_rotation_offset'])
+                    add(aid,'STAND_NUMBER',[origin,[origin[k]+direction[k]*10 for k in (0,1)]],'STAND_NUMBER' if i==0 else 'STAND_NUMBER:'+str(i),text=p.get('stand_number') or a['name'],text_height=p.get('number_height',4.),text_rotation_offset=n['text_rotation_offset'],rectangular_number=p.get('lead_type')=='ICAO')
             from editor6_geometry import stop_components
             if not p.get('auxiliary',False):result.update(stop_components(a))
             if p.get('remote_stand'):
                 from stand15 import remote_exit_lines
                 for index,path in enumerate(remote_exit_lines(a,scene)):
                     add(aid,'LEAD_OUT',path,f'REMOTE_EXIT:{index}',line_width=max(.15,p.get('lead_width',.15)))
-            if p.get('show_safety',False):
+            if p.get('show_safety',bool(p.get('ga_stand'))):
                 from stand_profiles import safety_profile
                 polygon=safety_profile(scene,a)
-                add(aid,'STAND_SAFETY',polygon,line_width=.1,dash=2 if p.get('auxiliary',False) else None,gap=2,continuous_safety14=True,open_stand_nose58=p.get('remote_stand',False))
+                if p.get('ga_stand'):
+                    from stand13 import ga_color
+                    add(aid,'STAND_SAFETY',polygon,ga_frame_color=ga_color(p,'ga_frame_color'),
+                        ga_outline_color=ga_color(p,'ga_outline_color'))
+                else:
+                    add(aid,'STAND_SAFETY',polygon,line_width=.1,dash=2 if p.get('auxiliary',False) else None,gap=2,continuous_safety14=True,open_stand_nose58=p.get('remote_stand',False))
         elif a['kind'] in ('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE') and p.get('auto_markings',True) and p.get('auto_signs',True):
             q,u=g.at(pts,g.length(pts)*.5);v=(-u[1],u[0]);q=[q[k]+-v[k]*(p['width']/4) for k in (0,1)]
             add(aid,'LOCATION',[q,[q[k]+u[k]*10 for k in (0,1)]],text=p.get('designation') or (__import__('re').match(r'[A-Za-z][A-Za-z0-9]*',a['name']).group() if __import__('re').match(r'[A-Za-z][A-Za-z0-9]*',a['name']) else 'T'),text_height=4)
             if p.get('maxspan'):
                 q,u=g.at(pts,min(30,g.length(pts)*.2));add(aid,'MAX_SPAN',[q,[q[k]+u[k]*10 for k in (0,1)]],text='MAX SPAN '+str(p['maxspan'])+' m',maxspan=p['maxspan'])
+    suppress_instructions=scene.data['meta'].get('suppress_runway_instruction_markings',False)
     for h in holding_locations(scene):
         owner=h['owner'];q=h['point'];u=h['tangent'];v=(-u[1],u[0]);key=h['key']
         add(owner,'HOLD_A',[q,[q[k]+u[k]*10 for k in (0,1)]],key+':HOLD_A',width=h['span'])
         movement=scene.movements.get(owner,{})
-        if movement.get('show_enhanced',True):
+        if not suppress_instructions and movement.get('show_enhanced',True):
             add(owner,'TWY_ENHANCED',h['enhanced'],key+':TWY_ENHANCED')
-        if not h['auto_signs']:continue
+        if suppress_instructions or not h['auto_signs']:continue
         r=scene.assets[h['runway']];text=r['props'].get('label_a','09')+'-'+r['props'].get('label_b','27');height=2 if h['code_letter'] in ('A','B') else 4
         text_width=len(text)*height*.6;background_width=text_width+1
         settings=scene.movements.get(owner,scene.assets.get(owner,{}).get('props',{}));paired=settings.get('paired_mandatory20_2',True)
@@ -198,13 +294,15 @@ def generated_markings(scene,apply_overrides=True):
     from marks11 import refine
     result=refine(scene,result)
     from stand_overlap9 import derived
-    result.update(derived(result,scene.data['meta'].get('merged_stand_overlaps',{})))
+    pairs=scene.data['meta'].get('merged_stand_overlaps',{})
+    dashed=scene.data['meta'].get('dashed_stand_overlaps',{})
+    result.update(derived(result,set(pairs)|set(dashed)))
     from marking_standards import permanently_closed,closure_components
     result={oid:a for oid,a in result.items() if not permanently_closed(scene,a.get('owner'))}
     result.update(closure_components(scene))
     result=__import__('model20').locations(scene,result)
     result=__import__('segments18').locations(scene,result)
-    result.update(__import__('directions20_18').generated(scene))
+    result.update(frame_parallel.result(directions_job,lambda:__import__('directions20_18').generated(scene)))
     result=__import__('enhanced19').refine(scene,result)
     result=__import__('styles19').normalize(scene,__import__('rules13').refine(scene,result),reposition=True)
     result=__import__('runway20').relocate(scene,result)
@@ -216,6 +314,53 @@ def generated_markings(scene,apply_overrides=True):
     from holding_point_boards import hp_boards
     result.update(hp_boards(scene,result))
 
+    from stand11 import frame
+    for oid,mark in list(result.items()):
+        owner=mark['owner']
+        stand=scene.assets.get(owner,{})
+        overrides=stand.get('props',{}).get('preset_nodes',{})
+        suffix=oid.removeprefix('AUTO:'+owner+':')
+        relative=None
+        centreline=False
+        if suffix.startswith('CUSTOM:pushback:'):
+            relative=overrides.get('centreline-relative:'+suffix)
+            centreline=relative is not None
+            if relative is None:
+                relative=overrides.get('relative:'+suffix)
+        absolute=overrides.get('@'+suffix)
+        if relative==[] or (relative is None and absolute==[]):
+            del result[oid]
+            continue
+        if relative is not None:
+            from stand_pushback import relative_coordinates
+            mark['points']=relative_coordinates(scene,stand,relative,restore=True,centreline=centreline)
+        elif absolute:
+            from stand13 import preset_polygon
+            mark['points']=preset_polygon(dict(stand,props=dict(stand['props'],preset_shapes={suffix:absolute})),suffix,[])
+        else:
+            edits=overrides.get(suffix)
+            if edits and len(edits)==len(mark['points']):
+                _,u,v=frame(stand)
+                mark['points']=[[x+du*u[0]+dv*v[0],y+du*u[1]+dv*v[1]]
+                                for (x,y),(du,dv) in zip(mark['points'],edits)]
+        if suffix.startswith('CUSTOM:pushback:'):
+            from stand_pushback import rounded_path
+            vertices=mark['points']
+            if overrides.get('snap:'+suffix) and len(vertices)>=2:
+                props=stand['props']
+                from model20 import axis as taxiway_axis
+                parent=taxiway_axis(scene,props.get('entry_asset'))
+                axis=parent['points'] if parent and props.get('entry_attached',True) else None
+                if owner.startswith('A-preview-'):
+                    x,y=stand['points'][0]
+                    axis=[[x,y-10000],[x,y+10000]]
+                if axis:
+                    _,_,endpoint=g.project(axis,vertices[-1])
+                    if endpoint is not None:
+                        vertices=[*vertices[:-1],endpoint]
+            mark['design_vertices']=vertices
+            mark['corner_radii']=dict(overrides.get('radius:'+suffix,()))
+            mark['points']=rounded_path(mark['design_vertices'],mark['corner_radii'])
     if apply_overrides:
         for oid,data in scene.data.get('generated_overrides',{}).items():
             if oid not in result:continue
@@ -231,6 +376,45 @@ def generated_markings(scene,apply_overrides=True):
             p=a['points'][0];angle=math.radians(data.get('rotation',0));scale=data.get('scale',1);c=math.cos(angle)*scale;s=math.sin(angle)*scale
             a['points']=[[p[0]+(q[0]-p[0])*c-(q[1]-p[1])*s+data.get('dx',0),p[1]+(q[0]-p[0])*s+(q[1]-p[1])*c+data.get('dy',0)] for q in a['points']]
             a['props'].update(data.get('props',{}));a['name']=data.get('name',a['name'])
+        for oid,mark in result.items():
+            if 'mandatory_side21_2' not in mark['props']:continue
+            group=oid.rsplit(':',1)[0]
+            override=scene.data['generated_overrides'].get(group+':-1',{})
+            station=override.get('mandatory_station')
+            if station is None:continue
+            path=mandatory_axis(scene,mark)
+            if not path or len(path)<2:continue
+            q,u=g.at(path,min(g.length(path),max(0.,station)))
+            p=mark['props']
+            heading=override.get('mandatory_direction',1)
+            u=[x*heading for x in u]
+            cross=p['mandatory_side21_2']*((p['mandatory_width21_2']-2*TAXI_MARKING_EDGE_CLEARANCE)/4+1.075/2)
+            anchor=[q[0]-u[1]*cross,q[1]+u[0]*cross]
+            mark['points']=[anchor,[anchor[k]+u[k]*10 for k in (0,1)]]
+    for mark in result.values():
+        owner=scene.assets.get(mark['owner'],{})
+        if owner.get('kind')=='STAND':
+            if mark['props']['mark_type']=='BRIDGE_COMPOSITE':
+                from terminal19 import stand_home
+                suffix=mark['id'].removeprefix('AUTO:'+owner['id']+':')
+                mark['props']['home_center']=stand_home(scene,owner,mark['points'],suffix)
+            from stand11 import frame
+            _,forward,_=frame(owner)
+            angle=math.atan2(forward[1],forward[0])+math.pi/4
+            x,y=owner['points'][-1]
+            mark['props'].update(hatch_angle=math.degrees(angle),
+                                 hatch_phase=-x*math.sin(angle)+y*math.cos(angle))
+    for oid,mark in list(result.items()):
+        if 'corner_radii' not in mark or len(mark['points'])<2:
+            continue
+        owner=mark['owner']
+        suffix=oid.removeprefix('AUTO:'+owner+':')
+        end=mark['points'][-1]
+        direction=g.unit(mark['points'][-2],end)
+        stop=synthetic(owner,'PUSH_WAIT',[end,[x+d for x,d in zip(end,direction)]],
+                       'PUSH_WAIT:'+suffix,width=2,line_width=.15,stand_part=True)
+        stop['pushback_parent']=oid
+        result[stop['id']]=stop
     for oid,board in no_entry_boards(scene,(*result.values(),*scene.assets.values())).items():
         if not apply_overrides or not scene.data['generated_overrides'].get(oid,{}).get('hidden'):
             result[oid]=board
@@ -279,11 +463,16 @@ def runway_components(a):
                 if sep+6<=p['width']:add(key,pos(station),t,end+':TDZ:'+str(i),width=sep,bars=(3,3,2,2,1,1)[i])
     return out
 
-def update_generated(scene,oid,name,points,props):
+def update_generated(scene,oid,name,points,props,*,displayed=None):
     originals=generated_markings(scene,False);original=originals[oid];p=original['points'][0];q=points[0]
+    if 'mandatory_side21_2' in original['props']:
+        displayed=displayed or generated_markings(scene).get(oid,original)
+        if g.distance(displayed['points'][0],q)>1e-7 and move_mandatory(scene,displayed,q):return
     u=g.unit(original['points'][0],original['points'][-1]);v=g.unit(points[0],points[-1]);angle=math.degrees(math.atan2(v[1],v[0])-math.atan2(u[1],u[0]))
     with scene.transaction('编辑自动生成标记'):
-        scene.data['generated_overrides'][oid]=dict(name=name,dx=q[0]-p[0],dy=q[1]-p[1],rotation=angle,scale=g.length(points)/g.length(original['points']),props={k:v for k,v in props.items() if original['props'].get(k)!=v})
+        previous=scene.data['generated_overrides'].get(oid,{})
+        shared={key:previous[key] for key in ('mandatory_station','mandatory_direction') if key in previous}
+        scene.data['generated_overrides'][oid]=dict(shared,name=name,dx=q[0]-p[0],dy=q[1]-p[1],rotation=angle,scale=g.length(points)/g.length(original['points']),props={k:v for k,v in props.items() if original['props'].get(k)!=v})
         if original['props']['mark_type']=='STAND_NUMBER':
             for pairid,paired in originals.items():
                 if pairid!=oid and paired.get('owner')==original.get('owner') and paired['props']['mark_type']=='STAND_NUMBER':scene.data['generated_overrides'][pairid]=copy.deepcopy(scene.data['generated_overrides'][oid])
@@ -310,8 +499,9 @@ def standardize_runway_mandatory(scene):
     overrides = scene.data['generated_overrides']
     layout_fields = {'text_height','character_ratio','margin','mandatory_panel_width',
                      'mandatory_width21_2','mandatory_side21_2','mandatory_hold21_2','background'}
-    geometry_fields = ('dx','dy','rotation','scale','editable_nodes')
-    changed = [oid for oid in ids & overrides.keys()
+    geometry_fields = ('dx','dy','rotation','scale','editable_nodes','mandatory_station','mandatory_direction')
+    bindings={oid.rsplit(':',1)[0]+':-1' for oid in ids}
+    changed = [oid for oid in (ids|bindings) & overrides.keys()
                if layout_fields.intersection(overrides[oid].get('props',{}))
                or any(key in overrides[oid] for key in geometry_fields)]
     if changed:

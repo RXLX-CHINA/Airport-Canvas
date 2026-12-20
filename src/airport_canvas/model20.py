@@ -14,9 +14,9 @@ def axis(scene,aid):
 def axes(scene):
     return {aid:a for aid in list(scene.assets)+list(scene.movements) if (a:=axis(scene,aid))}
 
-def snap(scene,q,tolerance=3.,parent=None):
+def snap(scene,q,tolerance=3.,parent=None,visible=None):
     from guidance20 import snap_axis
-    return snap_axis(scene,q,{aid:a for aid,a in axes(scene).items() if parent is None or aid==parent},tolerance)
+    return snap_axis(scene,q,{aid:a for aid,a in axes(scene).items() if (parent is None or aid==parent) and (visible is None or visible(aid))},tolerance)
 
 
 def entry_point(scene,a):
@@ -67,17 +67,23 @@ def locations(scene,result):
 def apron_colors(scene,items):
     aprons=[(polygon(a['points']),a['props'].get('pavement_color','#9199a1')) for a in scene.assets.values() if a['kind']=='APRON' and not a['props'].get('turn_pad')]
     if not aprons:return items
+    from geometry11 import STRtree
+    tree=STRtree([area for area,_ in aprons])
     routes=axes(scene);out=[]
     for item in items:
+        if item['type']!='polygon' or not item.get('fill') or item.get('black_underlay'):
+            out.append(item);continue
         oid=item.get('oid','');a=routes.get(oid)
         if not a and oid.startswith('J:'):
             parents=[routes[k] for k in oid.split(':')[1:3] if k in routes]
             if parents:a=dict(kind='TAXIWAY',props=dict(inherit_apron_color20=all(x['props'].get('inherit_apron_color20',True) for x in parents)))
         if not a and ':' in oid:a=routes.get(oid.split(':')[0])
-        if not a or a['kind'] in ('RUNWAY','ROAD') or item.get('road_priority20_5') or not a['props'].get('inherit_apron_color20',True) or item['type']!='polygon' or not item.get('fill') or item.get('black_underlay') or item.get('fill') not in ('#737b83',a['props'].get('pavement_color')):
+        if not a or a['kind'] in ('RUNWAY','ROAD') or item.get('road_priority20_5') or not a['props'].get('inherit_apron_color20',True) or item.get('fill') not in ('#737b83',a['props'].get('pavement_color')):
             out.append(item);continue
         remaining=polygon(item['points'])
-        for area,color in aprons:
+        # Overlapping aprons are painted in project order, not tree order.
+        for i in sorted(tree.query(remaining)):
+            area,color=aprons[i]
             if not remaining.intersects(area):continue
             inside=remaining.intersection(area)
             for part in polygons(inside):out.append(dict(item,points=[list(q) for q in part.exterior.coords][:-1],fill=color,apron_color20=True))

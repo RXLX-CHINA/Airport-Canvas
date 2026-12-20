@@ -1,6 +1,7 @@
 """Metre-based geometry; local X east/Y north, headings clockwise from north."""
 import math
 import bisect
+from functools import lru_cache
 
 class PathIndex:
     """One cumulative-length table for repeated station queries."""
@@ -12,6 +13,21 @@ class PathIndex:
         station=max(0,min(self.length,station));i=max(0,min(len(self.points)-2,bisect.bisect_right(self.stations,station)-1))
         a,b=self.points[i:i+2];u=unit(a,b);d=station-self.stations[i]
         return [a[0]+u[0]*d,a[1]+u[1]*d],u
+
+    def subpath(self,start,end):
+        if start>end:
+            return list(reversed(self.subpath(end,start)))
+        first,_=self.at(start)
+        last,_=self.at(end)
+        result=[first]
+        begin=bisect.bisect_right(self.stations,start,1)
+        stop=bisect.bisect_left(self.stations,end-1e-8,begin)
+        for point in self.points[begin:stop]:
+            if distance(result[-1],point)>1e-8:
+                result.append(list(point))
+        if distance(result[-1],last)>1e-8 or len(result)==1:
+            result.append(last)
+        return result
 
 def simplify(points,tolerance=.004):
     if len(points)<3:return points
@@ -40,7 +56,9 @@ def unit(a,b):
     return ((b[0]-a[0])/d,(b[1]-a[1])/d) if d>1e-9 else (1.,0.)
 def at(points,station):
     if not points or len(points)<2: raise ValueError('Path needs at least two points')
-    total=length(points)
+    return _at_length(points,station,length(points))
+
+def _at_length(points,station,total):
     if not -1e-7<=station<=total+1e-7: raise ValueError('Station outside path')
     station=max(0,min(total,station))
     for a,b in zip(points,points[1:]):
@@ -56,24 +74,36 @@ def project(points,p):
     for a,b in zip(points,points[1:]):
         d=distance(a,b)
         if d<1e-9: continue
-        u=unit(a,b); s=max(0,min(d,(p[0]-a[0])*u[0]+(p[1]-a[1])*u[1]))
-        q=[a[0]+u[0]*s,a[1]+u[1]*s]
-        candidate=(distance(q,p),offset+s,q)
-        if candidate[0]<best[0]: best=candidate
+        ux,uy=((b[0]-a[0])/d,(b[1]-a[1])/d) if d>1e-9 else (1.,0.)
+        s=max(0,min(d,(p[0]-a[0])*ux+(p[1]-a[1])*uy))
+        x,y=a[0]+ux*s,a[1]+uy*s
+        gap=math.hypot(x-p[0],y-p[1])
+        if gap<best[0]: best=(gap,offset+s,[x,y])
         offset+=d
     return best
 def line(center,span,heading):
     a=math.radians(heading); u=(math.sin(a),math.cos(a))
     return [[center[0]-u[0]*span/2,center[1]-u[1]*span/2],
             [center[0]+u[0]*span/2,center[1]+u[1]*span/2]]
+def _cubic_weights(steps):
+    for i in range(steps+1):
+        t=i/steps
+        yield (1-t)**3,3*(1-t)**2*t,3*(1-t)*t*t,t**3
+
+@lru_cache(maxsize=32)
+def _sample_weights(steps):
+    return tuple(_cubic_weights(steps))
+
 def cubic(a,b,start_tangent,end_tangent,handle=None,steps=80):
     d=distance(a,b)
     if d<.01: return [list(a),list(b)]
     h=handle if handle is not None else d*.4
     c=[a[0]+start_tangent[0]*h,a[1]+start_tangent[1]*h]
     e=[b[0]-end_tangent[0]*h,b[1]-end_tangent[1]*h]
-    return [[(1-t)**3*a[k]+3*(1-t)**2*t*c[k]+3*(1-t)*t*t*e[k]+t**3*b[k] for k in (0,1)]
-            for t in [i/steps for i in range(steps+1)]]
+    weights=_sample_weights(steps) if steps<=512 else _cubic_weights(steps)
+    return [[w0*a[0]+w1*c[0]+w2*e[0]+w3*b[0],
+             w0*a[1]+w1*c[1]+w2*e[1]+w3*b[1]]
+            for w0,w1,w2,w3 in weights]
 def radius(points):
     result=float('inf')
     for a,b,c in zip(points,points[1:],points[2:]):
@@ -82,7 +112,9 @@ def radius(points):
     return result
 def subpath(points,start,end):
     if start>end: return list(reversed(subpath(points,end,start)))
-    first,_=at(points,start); last,_=at(points,end); result=[first]; offset=0
+    if not points or len(points)<2: raise ValueError('Path needs at least two points')
+    total=length(points)
+    first,_=_at_length(points,start,total); last,_=_at_length(points,end,total); result=[first]; offset=0
     for a,b in zip(points,points[1:]):
         offset+=distance(a,b)
         if start<offset<end-1e-8 and distance(result[-1],b)>1e-8: result.append(list(b))

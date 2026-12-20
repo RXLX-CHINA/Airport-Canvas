@@ -5,7 +5,7 @@ import scene_geometry as g
 
 def stop_rows(asset):
     p=asset['props']
-    return p.get('stops') if 'stops' in p else [dict(id='default',name='1',aircraft=p.get('aircraft_codes','A320'),offset=0.,lateral=0.,rotation=0.,shape='T' if p.get('guidance')=='GUIDED' else 'UNGUIDED',length=p.get('stop_length',6 if p.get('guidance')=='UNGUIDED' else 2),width=p.get('stop_width',.15),visible=True)]
+    return p.get('stops') if 'stops' in p else [dict(id='default',name='1',aircraft=p.get('aircraft_codes','C172' if p.get('ga_stand') else 'A320'),offset=0.,lateral=0.,rotation=0.,shape='T' if p.get('guidance')=='GUIDED' else 'UNGUIDED',length=p.get('stop_length',6 if p.get('guidance')=='UNGUIDED' else 2),width=p.get('stop_width',.15),visible=True)]
 
 def add_stop(scene,aid):
     import copy
@@ -16,7 +16,9 @@ def add_stop(scene,aid):
 
 def stop_components(a):
     from automatic_markings import synthetic
+    from stand_aircraft import STOP_LABEL_LINE_GAP,stop_label_lines
     p=a['props'];q=a['points'][-1];_,u,v=__import__('stand11').frame(a);out={}
+    label_bands=[]
     for row in stop_rows(a):
         if not row.get('visible',True):continue
         angle=math.radians(row.get('rotation',0));t=[u[k]*math.cos(angle)+v[k]*math.sin(angle) for k in (0,1)]
@@ -25,6 +27,21 @@ def stop_components(a):
         suffix=key if row['id']=='default' else 'STOP:'+row['id']
         mark=synthetic(a['id'],key,[point,[point[k]+t[k]*10 for k in (0,1)]],suffix,width=row.get('length',2),line_width=row.get('width',.15),stop_shape=shape,
                        aircraft_types=row.get('aircraft_types'),aircraft=row.get('aircraft',''),stop_code='',aircraft_outward=p.get('outward',True),aircraft_height=p.get('aircraft_text_height',.2),stop_board_offset={'A':8,'B':8,'C':11,'D':16,'E':16,'F':16}.get(p.get('code_letter','C'),11))
+        props=mark['props']
+        codes=props['aircraft_types'] if props['aircraft_types'] is not None else props['aircraft'].replace(',',' ').split()
+        lines=stop_label_lines(codes)
+        if lines:
+            height=props['aircraft_height']
+            side=-1 if shape=='UNGUIDED' else 1
+            base=(2 if shape=='UNGUIDED' else props['width'])/2+.15
+            depth=(len(lines)*height+(len(lines)-1)*STOP_LABEL_LINE_GAP)/2
+            station=row.get('offset',0.)
+            lateral=side*row.get('lateral',0.)
+            edge=max([base+lateral]+[end for old_station,old_depth,old_side,end in label_bands
+                                     if old_side==side and abs(station-old_station)<depth+old_depth+.06])
+            props['stop_label_shift']=edge-base-lateral
+            extent=max(len(line) for line in lines)*height*.4+.12
+            label_bands.append((station,depth,side,edge+extent))
         mark['name']='停止线 '+row.get('name','')+' · '+row.get('aircraft','');out[mark['id']]=mark
     return out
 

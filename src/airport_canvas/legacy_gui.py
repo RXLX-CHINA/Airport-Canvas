@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from interface_language import APPROACH_LEVELS
 import qt_compat as tk
 from qt_compat import ttk,filedialog,messagebox
 import traceback
@@ -82,7 +83,7 @@ class AirportApp(tk.Tk):
     def __init__(self,scene=None):
         super().__init__();self.title('Airport Scene Studio · 机场场面编辑器')
         self.geometry('1480x940');self.minsize(1080,720)
-        self.scene=scene or AirportScene.demo();self.filepath=None;self.saved=json.dumps(self.scene.data,sort_keys=True)
+        self.scene=scene or AirportScene.demo();self.filepath=None;self.saved=copy.deepcopy(self.scene.data)
         self.selection=None;self.mode='SELECT';self.points=[];self.connect_ports=[];self.drag=None;self.route_preview=None
         self.zoom=0.4;self.origin=[500.,500.];self.render_items=[];self.report={};self.simulation=False
         self.labels=tk.BooleanVar(value=True);self.facilities=tk.BooleanVar(value=True);self.protection=tk.BooleanVar(value=True)
@@ -111,7 +112,7 @@ class AirportApp(tk.Tk):
         fm=tk.Menu(menu,tearoff=False);menu.add_cascade(label='文件',menu=fm)
         for label,cmd in [('新建场景  Ctrl+N',self.new),('打开场景  Ctrl+O',self.open),('保存场景  Ctrl+S',self.save),('另存为',lambda:self.save(True)),('导入旧版跑道/滑行道 JSON',self.import_legacy),('导出 PNG',lambda:self.export('png')),('导出 SVG',lambda:self.export('svg')),('导出核验报告',self.export_report),('退出',self.close)]:fm.add_command(label=label,command=cmd)
         em=tk.Menu(menu,tearoff=False);menu.add_cascade(label='编辑',menu=em)
-        for label,cmd in [('撤销 Ctrl+Z',self.undo),('重做 Ctrl+Y',self.redo),('编辑属性',self.edit_selected),('切分所选路线',self.split_selected),('删除对象',self.delete_selected),('编辑允许操纵矩阵',self.movement_matrix),('运行情景',self.edit_scenario),('项目坐标与设计基准',self.project_settings)]:em.add_command(label=label,command=cmd)
+        for label,cmd in [('撤销 Ctrl+Z',self.undo),('重做 Ctrl+Y',self.redo),('编辑属性',self.edit_selected),('切分所选路线',self.split_selected),('删除对象',self.delete_selected),('编辑允许操纵矩阵',self.movement_matrix),('运行情景',self.edit_scenario),('机场整体参数',self.project_settings)]:em.add_command(label=label,command=cmd)
         hm=tk.Menu(menu,tearoff=False);menu.add_cascade(label='帮助',menu=hm)
         hm.add_command(label='操作说明',command=self.help);hm.add_command(label='规范来源与覆盖状态',command=self.coverage)
         header=tk.Frame(self,bg='#172d43',height=65);header.pack(fill='x');header.pack_propagate(False)
@@ -170,20 +171,30 @@ class AirportApp(tk.Tk):
             menu.add_command(label=NAMES[kind],command=lambda k=kind:self.set_mode(k))
         menu.tk_popup(self.winfo_pointerx(),self.winfo_pointery())
 
+    def can_edit_object(self,oid):
+        styles=self.scene.data['meta'].get('object_display',{})
+        asset=self.scene.assets.get(oid) or getattr(self,'auto_assets',{}).get(oid) or {}
+        keys=[oid,asset.get('owner'),asset.get('props',{}).get('label_asset')]
+        if oid in self.scene.movements:
+            movement=self.scene.movements[oid]
+            keys.extend(movement[end]['asset'] for end in ('from','to'))
+        return not any(styles.get(key,{}).get('hidden') or styles.get(key,{}).get('opacity')==0 for key in keys)
+
     def pick(self,p,paths_only=False):
         threshold=10/self.zoom;best=None
         for aid,a in self.scene.assets.items():
-            if a['kind'] in PATH_KINDS:
+            if a['kind'] in PATH_KINDS and self.can_edit_object(aid):
                 d,station,q=g.project(a['points'],p)
                 hit=d<max(threshold,a['props']['width']/2)
                 if hit and (best is None or d<best[0]):best=(d,aid,station,q)
         if best:return best
         if not paths_only:
             for mid in reversed(list(self.scene.movements)):
+                if not self.can_edit_object(mid):continue
                 d,station,q=g.project(self.scene.movement_path(mid),p)
                 if d<max(threshold,self.scene.movements[mid]['width']/2):return d,mid,station,q
             for aid,a in reversed(list(self.scene.assets.items())):
-                if a['kind'] in AREA_KINDS and g.inside(p,a['points']):return 0,aid,0,p
+                if a['kind'] in AREA_KINDS and self.can_edit_object(aid) and g.inside(p,a['points']):return 0,aid,0,p
         return None
 
     def click(self,e):
@@ -293,7 +304,7 @@ class AirportApp(tk.Tk):
             u=g.unit(*pts);fields += [field('length','路径长度 (m)','float'),field('heading','真方位 / 本地朝向 (°)','float')]
             values.update(length=round(g.length(pts),4),heading=round(math.degrees(math.atan2(u[0],u[1]))%360,6))
         if a['kind']=='RUNWAY':
-            for key,label,typ,choices in [('label_a','物理 A 端号码','text',None),('label_b','物理 B 端号码','text',None),('level_a','A 端类别','text',['v','0','1','2','3']),('level_b','B 端类别','text',['v','0','1','2','3']),('displaced_a','A 端入口内移 (m)','float',None),('displaced_b','B 端入口内移 (m)','float',None),('lda_a','A 端 LDA (m，可空)','float',None),('lda_b','B 端 LDA (m，可空)','float',None)]:fields.append(field(key,label,typ,choices))
+            for key,label,typ,choices in [('label_a','物理 A 端号码','text',None),('label_b','物理 B 端号码','text',None),('level_a','A 端类别','text',APPROACH_LEVELS),('level_b','B 端类别','text',APPROACH_LEVELS),('displaced_a','A 端入口内移 (m)','float',None),('displaced_b','B 端入口内移 (m)','float',None),('lda_a','A 端 LDA (m，可空)','float',None),('lda_b','B 端 LDA (m，可空)','float',None)]:fields.append(field(key,label,typ,choices))
         if a['kind']=='STAND':
             fields += [field('guidance','引导方式','text',['GUIDED','UNGUIDED']),field('stop_reference','停止点参考','text',['NOSEWHEEL','LEFT_SEAT']),field('entry_mode','进出方式','text',['SELF_IN_PUSH_OUT','SELF_IN_OUT','TOW_IN_OUT']),field('group','机位组'),field('configuration','主/辅配置名称'),field('excludes','互斥机位（点击多选）','multi',[(x['id'],x['name']) for x in self.scene.assets.values() if x['kind']=='STAND' and x['id']!=oid])]
         if a['kind'] in ('STAND','APRON_TAXIWAY','STAND_TAXILANE'):
@@ -329,17 +340,20 @@ class AirportApp(tk.Tk):
 
     def edit_scenario(self):
         sc=self.scene.scenario;v=dict(sc)
-        fields=[field('name','情景名称'),field('date','情景日期 YYYY-MM-DD'),field('night','夜间运行','bool'),field('rvr','RVR (m)','float'),field('aircraft_wingspan','航空器翼展 (m)','float'),field('aircraft_length','航空器长度 (m)','float'),field('wheelbase','轮距/轴距数据 (m，可空)','float'),field('cockpit_to_nosewheel','驾驶舱至鼻轮 (m，可空)','float'),field('closed_assets','场景关闭对象（点击多选）','multi',[(a['id'],a['name']) for a in self.scene.assets.values()]),field('active_stands','占用机位（点击多选）','multi',[(a['id'],a['name']) for a in self.scene.assets.values() if a['kind']=='STAND']),field('permitted_movements','演示授权连接（非真实许可）','multi',[(m['id'],m['name']) for m in self.scene.movements.values()])]
+        fields=[field('name','情景名称'),field('date','情景日期 YYYY-MM-DD'),field('night','夜间运行','bool'),field('aircraft_wingspan','航空器翼展 (m)','float'),field('aircraft_length','航空器长度 (m)','float'),field('wheelbase','轮距/轴距数据 (m，可空)','float'),field('cockpit_to_nosewheel','驾驶舱至鼻轮 (m，可空)','float'),field('closed_assets','场景关闭对象（点击多选）','multi',[(a['id'],a['name']) for a in self.scene.assets.values()]),field('active_stands','占用机位（点击多选）','multi',[(a['id'],a['name']) for a in self.scene.assets.values() if a['kind']=='STAND']),field('permitted_movements','演示授权连接（非真实许可）','multi',[(m['id'],m['name']) for m in self.scene.movements.values()])]
         r=FormDialog(self,'运行情景 · 不控制真实机场',fields,v).result
         if not r:return
         try:self.scene.set_scenario(**r);self.route_preview=None;self.refresh()
         except (ValueError,TypeError) as exc:messagebox.showerror('修改未提交',str(exc),parent=self)
 
     def project_settings(self):
-        r=FormDialog(self,'项目坐标与设计基准',[field('name','项目名称'),field('crs','坐标参考系 / 本地设计标识'),field('design_date','设计基准日 YYYY-MM-DD'),field('magnetic_declination','磁差 (°，东正，可空)','float')],self.scene.data['meta']).result
+        r=FormDialog(self,'机场整体参数',[field('name','项目名称'),field('crs','坐标参考系 / 本地设计标识'),field('design_date','设计基准日 YYYY-MM-DD'),field('magnetic_declination','磁差 (°，东正，可空)','float'),field('airport_elevation','机场海拔 (m)','float'),field('runway_elevation_unit','跑道高程默认标注单位','text',['m','ft']),field('rvr','RVR (m)','float')],
+                     {'runway_elevation_unit':'m','airport_elevation':0.,**self.scene.data['meta'],'rvr':self.scene.scenario['rvr']}).result
         if r:
             try:
-                with self.scene.transaction('修改项目基准'):self.scene.data['meta'].update(r)
+                with self.scene.transaction('修改项目基准'):
+                    self.scene.scenario['rvr']=r.pop('rvr')
+                    self.scene.data['meta'].update(r)
                 self.refresh()
             except (ValueError,TypeError) as exc:messagebox.showerror('修改未提交',str(exc),parent=self)
 
@@ -459,7 +473,7 @@ class AirportApp(tk.Tk):
         if self.scene.undo():self.selection=None;self.route_preview=None;self.refresh()
     def redo(self):
         if self.scene.redo():self.selection=None;self.route_preview=None;self.refresh()
-    def dirty(self):return json.dumps(self.scene.data,sort_keys=True)!=self.saved
+    def dirty(self):return self.scene.data!=self.saved
     def update_title(self):self.title(('● ' if self.dirty() else '')+'Airport Scene Studio · '+(self.filepath.name if self.filepath else self.scene.data['meta']['name']))
     def confirm_leave(self):
         if not self.dirty():return True
@@ -467,13 +481,13 @@ class AirportApp(tk.Tk):
         return self.save() if answer else answer is not None
     def new(self):
         if not self.confirm_leave():return
-        self.scene=AirportScene();self.filepath=None;self.saved=json.dumps(self.scene.data,sort_keys=True);self.selection=None;self.route_preview=None;self.set_mode('SELECT');self.refresh();self.fit()
+        self.scene=AirportScene();self.filepath=None;self.saved=copy.deepcopy(self.scene.data);self.selection=None;self.route_preview=None;self.set_mode('SELECT');self.refresh();self.fit()
     def open(self):
         if not self.confirm_leave():return
         p=filedialog.askopenfilename(title='打开机场场景',filetypes=[('机场场景','*.airport.json'),('JSON','*.json')])
         if not p:return
         try:
-            scene=AirportScene.load(p);self.scene=scene;self.filepath=Path(p);self.saved=json.dumps(scene.data,sort_keys=True);self.selection=None;self.route_preview=None;self.set_mode('SELECT');self.refresh();self.fit()
+            scene=AirportScene.load(p);self.scene=scene;self.filepath=Path(p);self.saved=copy.deepcopy(scene.data);self.selection=None;self.route_preview=None;self.set_mode('SELECT');self.refresh();self.fit()
         except (ValueError,OSError,TypeError,KeyError) as exc:messagebox.showerror('打开失败',str(exc)+'\n旧版参数文件请使用“导入旧版”菜单。',parent=self)
     def save(self,save_as=False):
         p=self.filepath
@@ -481,7 +495,7 @@ class AirportApp(tk.Tk):
             chosen=filedialog.asksaveasfilename(title='保存机场场景',defaultextension='.airport.json',filetypes=[('机场场景','*.airport.json')])
             if not chosen:return False
             p=Path(chosen)
-        try:self.scene.save(p);self.filepath=p;self.saved=json.dumps(self.scene.data,sort_keys=True);self.update_title();self.status.set('已保存 '+str(p));return True
+        try:self.scene.save(p);self.filepath=p;self.saved=copy.deepcopy(self.scene.data);self.update_title();self.status.set('已保存 '+str(p));return True
         except (OSError,ValueError) as exc:messagebox.showerror('保存失败',str(exc),parent=self);return False
     def export(self,kind):
         p=filedialog.asksaveasfilename(title='导出整场设计预览',defaultextension='.'+kind,filetypes=[(kind.upper(),'*.'+kind)])

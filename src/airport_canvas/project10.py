@@ -109,6 +109,48 @@ def legacy_controls(scene,mid,controls):
     with scene.transaction('编辑关联滑行道两端控制柄'):
         set_nodes(scene,a['id'],nodes);follow_welds(scene,a['id'])
 
+def normalize_detached_rapid_exits(scene):
+    """Reclassify detached drawn exits while retaining their authored geometry."""
+    candidates={aid:a for aid,a in scene.assets.items() if a['kind'] in TAXIS and
+                (a['props'].get('rapid_exit') or a['props'].get('rapid_drawn_axis56')
+                 or a['props'].get('route_type')=='快速脱离道')}
+    if not candidates:return
+    from geometry11 import LineString,Polygon
+    runways={aid:a for aid,a in scene.assets.items() if a['kind']=='RUNWAY'}
+    footprints=[Polygon(g.rectangle(a['points'],a['props']['width'])).buffer(.02)
+                for a in runways.values()]
+    connected=set()
+    legacy={}
+    for mid,movement in scene.movements.items():
+        for first,second in (('from','to'),('to','from')):
+            aid=movement[first]['asset']
+            if aid not in candidates or movement[second]['asset'] not in runways:continue
+            if movement.get('legacy_attachment'):
+                if movement['role']=='RAPID_EXIT':legacy.setdefault(aid,[]).append(mid)
+            else:
+                connected.add(aid)
+    removed=set()
+    for aid,asset in candidates.items():
+        if aid in connected:continue
+        path=LineString(asset['points'])
+        if any(footprint.intersects(path) for footprint in footprints):continue
+        asset['kind']='TAXIWAY'
+        props=asset['props']
+        props.update(route_type='滑行道',rapid_exit=False,flow='BOTH')
+        for key in ('rapid_drawn_axis56','rapid_fit_note','rapid_original','rapid_geometry39',
+                    'rapid_radius','rapid_angle','reverse_join_radius','reverse_surface_radius',
+                    'hide_entry_markings43'):
+            props.pop(key,None)
+        removed.update(legacy.get(aid,()))
+    if removed:
+        for mid in removed:del scene.movements[mid]
+        scene.scenario['permitted_movements']=[mid for mid in scene.scenario['permitted_movements'] if mid not in removed]
+        scene.data['generated_overrides']={oid:value for oid,value in scene.data['generated_overrides'].items()
+                                           if oid.split(':',2)[1] not in removed}
+        scene.data['junctions']={jid:row for jid,row in scene.data['junctions'].items()
+                                 if removed.isdisjoint(row.get('assets',()))}
+
+
 def rapid_option(scene,aid,enabled):
     a=scene.assets[aid]
     if a['kind'] not in TAXIS:raise ValueError('请选择连接跑道的滑行道')

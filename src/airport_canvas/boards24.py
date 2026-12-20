@@ -36,9 +36,49 @@ def pavement(scene,surfaces=None):
                 start=runway['points'][index]
                 finish=[start[k]+sign*u[k]*length for k in (0,1)]
                 shapes.append(polygon(g.rectangle([start,finish],runway['props']['width'])))
-    result=unary_union([*shapes,road_union(scene)],grid_size=.0001)
+    # Only "does a board touch pavement" and "how far is pavement" are asked of
+    # this mask, which the individual pieces answer exactly through a spatial
+    # index; the costly global boolean union of the whole airport is skipped.
+    result=PavementMask([*shapes,road_union(scene)])
     if not scene._transaction_depth:scene._board_pavement24=(key,result)
     return result
+
+
+class PavementMask:
+    """Pavement as indexed vector pieces: intersects/distance/bounds queries."""
+    def __init__(self,shapes):
+        import numpy as np
+        from shapely import STRtree,bounds,prepare
+        self.shapes=[s for s in shapes if s is not None and not s.is_empty]
+        self.is_empty=not self.shapes
+        self.tree=STRtree(self.shapes)
+        self.array=np.array(self.shapes,dtype=object)
+        if self.shapes:prepare(self.array)  # exact tests against indexed pieces
+        if self.shapes:
+            b=bounds(np.array(self.shapes,dtype=object))
+            self.bounds=(float(b[:,0].min()),float(b[:,1].min()),float(b[:,2].max()),float(b[:,3].max()))
+        else:
+            self.bounds=(float('nan'),)*4
+
+    def intersects_many(self,geometries):
+        import numpy as np
+        geometries=np.asarray(geometries,dtype=object).reshape(-1)
+        hit=np.zeros(len(geometries),dtype=bool)
+        if len(geometries) and self.shapes:
+            from shapely import intersects
+            pairs=self.tree.query(geometries)
+            if pairs.shape[1]:
+                exact=intersects(self.array[pairs[1]],geometries[pairs[0]])
+                hit[pairs[0][exact]]=True
+        return hit
+
+    def intersects(self,geometry):
+        return bool(self.intersects_many([geometry])[0])
+
+    def distance(self,geometry):
+        if not self.shapes:return float('inf')
+        _,distances=self.tree.query_nearest(geometry,return_distance=True)
+        return float(distances.min()) if len(distances) else float('inf')
 
 
 def group_faces(items):
@@ -58,7 +98,8 @@ def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False):
     """Pack complete faces against the prepared pavement and preceding boards."""
     from shapely import box, intersects, prepare
     import numpy as np
-    if mask is not None:prepare(mask)
+    indexed=isinstance(mask,PavementMask)
+    if mask is not None and not indexed:prepare(mask)
     use_mask=mask is not None and not mask.is_empty
     occupied=[]
     offsets={}
@@ -89,7 +130,17 @@ def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False):
                                       (limits[:,None,1]<=previous[None,:,3]) &
                                       (limits[:,None,3]>=previous[None,:,1])).any(axis=1))
             else:hits=np.arange(len(shifts))
-            if len(hits) and use_mask:hits=hits[~intersects(mask,box(*limits[hits].T))]
+            if len(hits) and use_mask:
+                # Only the first free candidate is used: test the preferred
+                # shifts in small batches instead of every ring at once.
+                found=None
+                for begin in range(0,len(hits),8):
+                    chunk=hits[begin:begin+8]
+                    boxes=box(*limits[chunk].T)
+                    clear=chunk[~(mask.intersects_many(boxes) if indexed else intersects(mask,boxes))]
+                    if len(clear):found=clear[0];break
+                if found is None:return None
+                hits=[found]
             if not len(hits):return None
             index=hits[0]
             occupied.append(limits[index])
@@ -140,28 +191,69 @@ def scaled_face(items,zoom):
     return scale_face(items,20/(max(zoom,.0001)*height))
 
 
-def scale_face(items,factor):
+def face_origin(items):
     points=[p for e in items for p in e['points']]
-    origin=[sum(p[i] for p in points)/len(points) for i in (0,1)]
+    return [sum(p[i] for p in points)/len(points) for i in (0,1)]
+
+
+def scale_face(items,factor,origin=None):
+    ox,oy=origin if origin is not None else face_origin(items)
     result=[]
     for e in items:
-        row=dict(e,points=[[origin[i]+(p[i]-origin[i])*factor for i in (0,1)] for p in e['points']])
+        row=dict(e,points=[[ox+(x-ox)*factor,oy+(y-oy)*factor] for x,y,*_ in e['points']])
         for key in ('size','width','text_width','face_height24'):
             if row.get(key):row[key]*=factor
         result.append(row)
     return result
 
 
+class LocalBoardsUnknown(Exception):
+    """A cropped (local) frame cannot reproduce the board enlargement."""
+
+
+import threading as _threading
+_local_frame=_threading.local()
+
+
+def _local_reference_factor(groups):
+    """Enlargement used by the previous complete frame, read off its boards.
+
+    Only set while a local frame is computed for a cropped scene: the automatic
+    factor depends on the extent of the whole airport and on every board."""
+    reference=getattr(_local_frame,'heights',None)
+    if reference is None:return None
+    ratios=[]
+    for oid,group in groups.items():
+        h=max((e.get('face_height24') or 0 for e in group),default=0)
+        if oid in reference and h>0:ratios.append(reference[oid]/h)
+    if not ratios:raise LocalBoardsUnknown('no unchanged board to read the enlargement from')
+    ratios.sort()
+    return ratios[len(ratios)//2]
+
+
 def project_augmentation(scene,items,mask):
-    from scene_render import bounds
-    x0,y0,x1,y1=bounds(scene)
     configured=scene.data["meta"].get("board_enlarge_factor")
     fixed=isinstance(configured,(int,float)) and math.isfinite(configured) and 1<=configured<=10
+    if not fixed and getattr(_local_frame,'heights',None) is not None:
+        groups=group_faces(items)
+        if not groups:return items
+        factor=_local_reference_factor(groups)
+        if abs(factor-1)<1e-9:return items
+        origins={oid:face_origin(group) for oid,group in groups.items()}
+        scaled={oid:scale_face(group,factor,origins[oid]) for oid,group in groups.items()}
+        offsets=layout_faces(scaled,mask,max_shift=3.,local_auto=True)
+        if offsets is None or len(offsets)!=len(scaled):raise LocalBoardsUnknown('boards do not fit locally')
+        faces={oid:iter(shift_face(scaled[oid],delta)) for oid,delta in offsets.items()}
+        return [next(faces[e['oid']]) if e.get('sign_board21_2') else e for e in items
+                if not e.get('sign_board21_2') or e['oid'] in faces]
+    from scene_render import bounds
+    x0,y0,x1,y1=bounds(scene)
     preference=configured if fixed else max(1.5,min(3.,max(x1-x0,y1-y0)/1000.))
     groups=group_faces(items)
+    origins={oid:face_origin(group) for oid,group in groups.items()}
     for fraction in ((1.,) if fixed else (1.,.75,.5,.25,.125)):
         factor=1+(preference-1)*fraction
-        scaled={oid:scale_face(group,factor) for oid,group in groups.items()}
+        scaled={oid:scale_face(group,factor,origins[oid]) for oid,group in groups.items()}
         offsets=layout_faces(scaled,mask,max_shift=None if fixed else 3.,local_auto=True)
         if offsets is None:continue
         if len(offsets)!=len(scaled) and not fixed:continue
