@@ -85,6 +85,20 @@ class EventHub(C.QObject):
                 return False
         ref=getattr(obj,'_ac_wrapper',None);widget=ref() if ref else None
         if widget is None or widget._destroyed:return False
+        if (event.type() in (C.QEvent.Type.ShortcutOverride,C.QEvent.Type.KeyPress,C.QEvent.Type.KeyRelease)
+                and event.key()==Qt.Key.Key_Space):
+            # The inspector is embedded in a graphics proxy, so its view receives keys first.
+            target=obj
+            if isinstance(obj,W.QGraphicsView) or isinstance(getattr(widget,'q',None),W.QGraphicsView):
+                scene=widget.q.scene()
+                proxy=scene.focusItem() if scene else None
+                if isinstance(proxy,W.QGraphicsProxyWidget) and proxy.widget() is not None:
+                    target=proxy.widget().focusWidget()
+            if isinstance(target,(W.QLineEdit,W.QTextEdit,W.QPlainTextEdit,W.QAbstractSpinBox)):
+                if event.type()==C.QEvent.Type.ShortcutOverride:
+                    event.accept()
+                    return True
+                return False
         layout=getattr(widget,'viewport_layout11',None)
         if layout and obj is widget.q.viewport() and event.type() in (C.QEvent.Type.Show,C.QEvent.Type.Resize):
             C.QTimer.singleShot(0,layout)
