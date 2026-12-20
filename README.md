@@ -5,10 +5,19 @@
 **Airport Canvas** 是一款 Windows 桌面机场绘图编辑器，用于绘制可编辑的机场平面图、配置助航灯光和排版模拟航图。它适用于机场布局学习、模拟场景设计和制图。软件中的审阅提示用于辅助检查，模拟航图仅供学习，不用于实际导航。
 
 作者 · **刃下狼血**  
-版本 · **v1.3**  
+版本 · **v1.4**<br>
 许可证 · **GPL-3.0-only**
 
 [English](#english) · [快速入门](src/airport_canvas/QUICK_START.md) · [完整手册](src/airport_canvas/USER_GUIDE.md) · [图文教程](https://rxlx-china.github.io/Airport-Canvas/Airport-Canvas-1.2-Tutorial.html) · [更新日志](https://rxlx-china.github.io/Airport-Canvas/Airport-Canvas-Changelog.html)
+
+## v1.4 新功能
+
+- 按 R 切换顶部和左侧的米制标尺。刻度随缩放更新，并适配浅色和深色主题。
+- 按 P 拾取道面中线或边缘方向，支持自动判断、仅平行和仅垂直。Ctrl 临时切换到工程网格水平或铅垂。按一次 Esc 或右键清除参照并保留已绘制节点。
+- F9 道面线稿模式保留底图和吸附，可先绘制路线骨架，再退出模式渲染完整道面。
+- 优化转弯引导缓存、道肩标志查重及道面底层轮廓绘制，改善复杂路口编辑和视角缩放。
+
+[Airport Canvas Wiki](docs/wiki/index.html) · [v1.4 更新日志](docs/Airport-Canvas-Changelog.html#ver-1-4)
 
 ## 特色工作流
 
