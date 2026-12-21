@@ -98,7 +98,7 @@ class AirportApp(tk.Tk):
 
     def report_callback_exception(self,exc,val,tb):
         details=''.join(traceback.format_exception(exc,val,tb))
-        try:(BASE/'gui_error.log').write_text(details,encoding='utf-8')
+        try:__import__('qt_core21').error_log().write_text(details,encoding='utf-8')
         except OSError:pass
         messagebox.showerror('操作失败',str(val)+'\n详细信息见 gui_error.log',parent=self)
 

@@ -1,0 +1,179 @@
+name: Regression
+
+# Checks on a real Windows x64 machine (and on macOS) that a branch still behaves
+# like the upstream version it started from. It cannot click through the
+# interface; that part stays a manual test.
+#
+# Quick checks, a few minutes, on every push that touches the program: the static
+# release check, importing the entry module and a start from source.
+#
+# Frames against the baseline, about two hours, only when asked for:
+#   - push a tag whose name starts with frames- to the commit to check
+#     (git tag frames-1 BRANCH, then git push origin frames-1), or
+#   - run the workflow by hand (Actions tab, or: gh workflow run regression.yml --ref BRANCH).
+# Every sample is edited step by step and each full frame must equal the one the
+# baseline builds from the same project data. The tag can be deleted afterwards,
+# or kept under one name and moved: a moved tag replaces a comparison still running.
+
+on:
+  push:
+    branches: ['**']
+    # Tags are not held back by the paths below; v* tags belong to the build workflow.
+    tags: ['frames-*']
+    paths:
+      - 'src/**'
+      - 'docs/ac-projects/**'
+      - 'requirements.txt'
+      - '.github/workflows/regression.yml'
+      - '.github/scripts/**'
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Samples to compare, e.g. "ZSQD VMMC". Leave empty for every sample.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  # The baseline is the commit where this branch left BASELINE_BRANCH of BASELINE_REPOSITORY.
+  BASELINE_REPOSITORY: RXLX-CHINA/Airport-Canvas
+  BASELINE_BRANCH: main
+  PYTHONUTF8: '1'
+  QT_QPA_PLATFORM: offscreen
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Quick checks (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: macOS arm64
+            os: macos-latest
+    steps:
+      # Git for Windows would otherwise rewrite line endings; test the files as committed.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Static release check
+        run: python src/airport_canvas/release_check.py
+
+      - name: Import the entry module
+        working-directory: src/airport_canvas
+        run: python -c "import gui; print('Imported', gui.AirportApp.__module__)"
+
+      - name: Start from source and open ZSQD
+        run: >
+          python .github/scripts/launch_check.py
+          --error-log src/airport_canvas/gui_error.log
+          --error-log "$HOME/Library/Logs/Airport Canvas/gui_error.log"
+          -- python src/airport_canvas/gui.py docs/ac-projects/ZSQD.ACP
+
+      - name: Check the editor with incremental frames
+        if: hashFiles('src/airport_canvas/frame_memo.py') != ''
+        run: python src/airport_canvas/frame_check.py --editor ZSQD
+
+  frames:
+    name: Frames against the baseline (${{ matrix.name }})
+    needs: check
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/frames-')
+    runs-on: ${{ matrix.os }}
+    # Every sample is rebuilt a few hundred times; allow for the slow hosted machines.
+    timeout-minutes: 240
+    # A newer request for the same tag or branch replaces a running comparison. A push
+    # that does not ask for frames gets a group of its own, so it can never cancel one.
+    concurrency:
+      group: >-
+        regression-frames-${{ matrix.os }}-${{
+        (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/frames-'))
+        && github.ref || github.run_id }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: macOS arm64
+            os: macos-latest
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Export the baseline
+        run: |
+          git fetch --no-tags "https://github.com/$BASELINE_REPOSITORY.git" "$BASELINE_BRANCH"
+          if ! base=$(git merge-base HEAD FETCH_HEAD); then
+            echo "::error::This branch shares no history with $BASELINE_REPOSITORY $BASELINE_BRANCH."
+            exit 1
+          fi
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$base"
+          {
+            echo "### ${{ matrix.name }}"
+            echo "Baseline: \`$BASELINE_REPOSITORY\` \`$BASELINE_BRANCH\` at \`${base:0:7}\` ($(git log -1 --format=%s "$base"))"
+            echo "Checked: \`${GITHUB_SHA:0:7}\`, $(git rev-list --count "$base..HEAD") commits after the baseline"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare frames with the baseline
+        if: hashFiles('src/airport_canvas/frame_check.py') != ''
+        env:
+          SAMPLES: ${{ inputs.samples }}
+        run: |
+          set -o pipefail
+          baseline="$RUNNER_TEMP/baseline/src/airport_canvas"
+          reference=(--reference "$baseline")
+          if [ "$RUNNER_OS" = macOS ] && [ ! -f "$baseline/macos_support.py" ]; then
+            # A baseline without macOS support finds none of its fonts on a Mac, so labels
+            # fitted to the width of their text land elsewhere. That is the Mac layer
+            # working, not a regression, and Windows takes the same path in both trees.
+            echo "::notice::The baseline has no macOS support, so frames are not compared with it on macOS."
+            reference=()
+            # Without a baseline only the incremental frames are left to check.
+            [ -f src/airport_canvas/frame_memo.py ] || exit 0
+          fi
+          status=0
+          python src/airport_canvas/frame_check.py $SAMPLES \
+            --jobs "$(python -c 'import os; print(os.cpu_count() or 2)')" \
+            "${reference[@]}" | tee frame_check.txt || status=$?
+          {
+            echo '```'
+            grep -E 'frames|Frame check|FAIL' frame_check.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Note the missing frame check
+        if: hashFiles('src/airport_canvas/frame_check.py') == ''
+        run: echo "::warning::src/airport_canvas/frame_check.py is not in this branch, so frames were not compared with the baseline."

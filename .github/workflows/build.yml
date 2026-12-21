@@ -1,0 +1,150 @@
+name: Build
+
+# Builds the Windows x64 portable ZIP and installer and the macOS arm64 DMG.
+# Run it by hand from the Actions tab, or push a tag such as v1.3: a tag also
+# collects the packages in a draft release for review before publishing.
+# The macOS app is signed ad hoc and not notarized, so other Macs must allow it
+# under System Settings → Privacy & Security on first launch.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The Nuitka release the macOS build was last verified with.
+  NUITKA_VERSION: '4.4'
+  PYTHONUTF8: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      # Git for Windows would otherwise rewrite line endings; package the files as committed.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+
+      - name: Install requirements and Nuitka
+        run: python -m pip install -r requirements.txt "Nuitka==$NUITKA_VERSION"
+
+      - name: Find or install Inno Setup
+        shell: pwsh
+        run: |
+          $find = {
+            Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          $iscc = & $find
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $iscc = & $find
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup.' }
+          Write-Host "Using $($iscc.FullName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "ISCC=$($iscc.FullName)"
+
+      # Nuitka asks before it downloads its DLL dependency tool and takes a closed
+      # input as "no"; the stream of "y" answers that question.
+      - name: Build the portable ZIP and the installer
+        run: python build_windows.py --iscc "$ISCC" < <(yes)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AirportCanvas-Windows-x64
+          path: |
+            release/*.zip
+            release/*.exe
+          if-no-files-found: error
+
+      # Runs after packaging so nothing the program writes beside itself is shipped.
+      - name: Start the built program and open ZSQD
+        run: >
+          python .github/scripts/launch_check.py
+          --error-log build/gui.dist/gui_error.log
+          -- build/gui.dist/AirportCanvas.exe docs/ac-projects/ZSQD.ACP
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Note the missing macOS build script
+        if: hashFiles('build_macos.py') == ''
+        run: echo "::warning::build_macos.py is not in this branch, so no macOS app was built."
+
+      - uses: actions/setup-python@v7
+        if: hashFiles('build_macos.py') != ''
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install requirements and Nuitka
+        if: hashFiles('build_macos.py') != ''
+        run: python -m pip install -r requirements.txt "Nuitka==$NUITKA_VERSION"
+
+      - name: Build the app and the DMG
+        if: hashFiles('build_macos.py') != ''
+        run: python build_macos.py
+
+      - uses: actions/upload-artifact@v7
+        if: hashFiles('build_macos.py') != ''
+        with:
+          name: AirportCanvas-macOS-arm64
+          path: release/*.dmg
+          if-no-files-found: error
+
+      - name: Start the built app and open ZSQD
+        if: hashFiles('build_macos.py') != ''
+        run: >
+          python .github/scripts/launch_check.py
+          --error-log "$HOME/Library/Logs/Airport Canvas/gui_error.log"
+          -- "release/Airport Canvas.app/Contents/MacOS/AirportCanvas" docs/ac-projects/ZSQD.ACP
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+
+      - name: Attach the packages to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l packages
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" packages/* --clobber
+          else
+            gh release create "$TAG" packages/* --draft --verify-tag --title "Airport Canvas $TAG" --generate-notes
+          fi
