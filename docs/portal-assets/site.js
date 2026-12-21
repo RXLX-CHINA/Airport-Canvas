@@ -1,32 +1,48 @@
-const descriptions=[
-['机场几何编辑界面','在画布上编辑机场几何，并在属性面板调整所选对象。','Geometry editor','Edit airport geometry on the canvas and adjust the selected object in the inspector.'],
-['F5 标识编辑界面','查看目的地与方向标识，检查交叉口的文字、箭头和标记牌。','F5 sign editor','Inspect destination and direction markings, arrows and signs at intersections.'],
-['F6 滑行道分段界面','用彩色分段追踪滑行道及其转弯引导线。','F6 taxiway segments','Trace taxiway segments and their turn guidance lines by color.'],
-['F7 助航灯光界面','在深色画布上检查跑道、滑行道和等待位置的灯光。','F7 airfield lighting','Inspect runway, taxiway and holding-position lights on a dark canvas.'],
-['F8 航图排版界面','设置航图的图框、图例、比例尺和裁切范围，预览排版结果。','F8 chart layout','Set the frame, legend, scale and crop, then preview the chart layout.']];
-const labels=[...document.querySelectorAll('[data-en]')];
-const localizedAssets=[...document.querySelectorAll('[data-alt-en]')];
-const controls=[...document.querySelectorAll('[data-view]')];
-const toggle=document.querySelector('#language');
-const preview=document.querySelector('#view-image');
-const caption=document.querySelector('#view-caption');
-let english=false;
-let selected=0;
-for(const node of labels) node.dataset.zh=node.textContent;
-for(const node of localizedAssets) node.dataset.altZh=node.alt;
-function refresh(){
- document.documentElement.lang=english?'en':'zh-CN';
- document.title=english?'Airport Canvas — Aerodrome Editor':'Airport Canvas — 机场绘图编辑器';
- toggle.textContent=english?'中文':'EN';
- toggle.lang=english?'zh-CN':'en';
- toggle.setAttribute('aria-label',english?'切换到中文':'Switch to English');
- for(const node of labels) node.textContent=english?node.dataset.en:node.dataset.zh;
- for(const node of localizedAssets) node.alt=english?node.dataset.altEn:node.dataset.altZh;
- for(const control of controls) control.setAttribute('aria-pressed',String(Number(control.dataset.view)===selected));
- preview.src='./portal-assets/view-'+selected+'.webp';
- preview.alt=descriptions[selected][english?2:0];
- caption.textContent=descriptions[selected][english?3:1];
+const lessons = {
+  runway: ['runway','沿跑道中线依次点选 17 端和 35 端，核对编号。两端的停止道单独设置。','Click the center of the 17 and 35 ends in sequence. Check the numbers and set the stopways separately.'],
+  trim: ['segments','右键点「末端截断」选切右端，左键选切左端。检查红色虚线后，左键点画布确认，按 Esc 取消。','Right-click the trim tool to remove the right end or left-click for the left end. Check the red dashes, then left-click the canvas to confirm or press Esc to cancel.'],
+  pier: ['terminal','先点航站楼外墙，向机坪挤出指廊。再从指廊外沿起笔，把廊桥伸向机头位置。','Extend the pier from the terminal wall toward the apron. Start the bridge on the pier edge and extend it toward the aircraft nose.'],
+  stand: ['stand','把引入线起点吸附到滑行道中线，第二点确定机头停止位置，按回车完成。','Snap the lead-in to the taxiway centerline. Click the nose stop position and press Enter.'],
+  chart: ['export','缩放至选区适合图框，检查两端编号、指北针和图例，再用航图模式导出 PNG。','Fit the selection to the frame. Check runway numbers, north arrow and legend before exporting a PNG in chart mode.']
+};
+const video = document.querySelector('#details video');
+const buttons = [...document.querySelectorAll('[data-id]')];
+const language = document.querySelector('#language');
+const range = document.querySelector('[type=range]');
+const search = document.querySelector('[type=search]');
+const labels = [...document.querySelectorAll('[data-en]')];
+const original = labels.map(el => [...el.childNodes]);
+let selected = buttons[0];
+let en = false;
+
+function describe() {
+  const [page, zhTip, enTip] = lessons[selected.dataset.id];
+  document.querySelector('#tip').textContent = en ? enTip : zhTip;
+  document.querySelector('#guide').href = 'wiki/' + page + '.html';
+  video.setAttribute('aria-label', selected.querySelector('span').textContent);
+  for (const button of buttons) button.setAttribute('aria-pressed', String(button === selected));
 }
-for(const control of controls) control.addEventListener('click',()=>{selected=Number(control.dataset.view);refresh();});
-toggle.addEventListener('click',()=>{english=!english;refresh();});
-refresh();
+for (const button of buttons) button.onclick = () => {
+  if (selected !== button) {
+    selected = button;
+    const base = 'portal-assets/demo-' + button.dataset.id;
+    video.poster = base + '.webp';
+    video.src = base + '.mp4';
+    describe();
+  }
+  video.play().catch(() => { /* Native controls remain available. */ });
+};
+range.oninput = () => range.parentElement.style.setProperty('--split', range.value + '%');
+range.oninput();
+language.onclick = () => {
+  en = !en;
+  document.documentElement.lang = en ? 'en' : 'zh-CN';
+  document.title = en ? 'Airport Canvas — Aerodrome Editor' : 'Airport Canvas — 机场绘图编辑器';
+  language.textContent = en ? '中文' : 'EN';
+  labels.forEach((el, i) => el.replaceChildren(...(en ? [el.dataset.en] : original[i])));
+  range.setAttribute('aria-label', en ? 'Sketch percentage' : '线稿显示比例');
+  search.placeholder = en ? 'Search the Chinese Wiki, e.g. 机位编号' : '试试「转弯半径」或「机位编号」';
+  search.setAttribute('aria-label', en ? 'Search Wiki' : '搜索 Wiki');
+  describe();
+};
+describe();
