@@ -1,0 +1,339 @@
+/* ==========================================================
+   Airport Canvas 操作教程 · Wiki 样式
+   布局：顶部搜索栏 + 左侧边栏 + 中间正文 + 右侧本页目录
+   ========================================================== */
+:root{
+  --brand:#15766b;
+  --brand-dark:#0f5e56;
+  --brand-mid:#208479;
+  --brand-ink:#204950;
+  --brand-light:#eef5f2;
+  --text:#182c38;
+  --text-soft:#516977;
+  --text-faint:#7d95a0;
+  --line:#dbe6e3;
+  --line-soft:#e8f0ee;
+  --bg:#f4f6f4;
+  --card:#ffffff;
+  --radius:12px;
+  --topbar-h:60px;
+  --sidebar-w:270px;
+  --toc-w:230px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:calc(var(--topbar-h) + 16px)}
+body{
+  margin:0;background:var(--bg);color:var(--text);
+  font:16px/1.85 "Microsoft YaHei","PingFang SC",-apple-system,"Segoe UI",Roboto,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--brand);text-decoration:none}
+a:hover{color:var(--brand-dark);text-decoration:underline}
+img{max-width:100%}
+::selection{background:#bfe6df}
+
+/* ---------------- 顶部栏 ---------------- */
+.wiki-topbar{
+  position:sticky;top:0;z-index:50;height:var(--topbar-h);
+  display:flex;align-items:center;gap:14px;padding:0 18px;
+  background:rgba(255,255,255,.94);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);
+  box-shadow:0 1px 3px rgba(20,60,60,.05);
+}
+.wiki-menu-btn{
+  display:none;align-items:center;justify-content:center;
+  width:38px;height:38px;border:1px solid var(--line);border-radius:9px;
+  background:#fff;color:var(--brand-dark);font-size:18px;cursor:pointer;
+}
+.wiki-menu-btn:hover{background:var(--brand-light)}
+.wiki-brand{display:flex;align-items:center;gap:10px;color:var(--brand-dark);white-space:nowrap}
+.wiki-brand:hover{text-decoration:none}
+.wiki-brand__mark{
+  width:36px;height:36px;border-radius:9px;flex:0 0 auto;overflow:hidden;
+  background:var(--brand-light);display:grid;place-items:center;
+  box-shadow:0 2px 6px rgba(15,94,86,.28);
+}
+.wiki-brand__mark img{width:100%;height:100%;object-fit:cover;display:block}
+.wiki-brand__text b{display:block;font-size:17px;font-weight:800;letter-spacing:.2px;line-height:1.25}
+.wiki-brand__text small{display:block;font-size:12px;font-weight:500;color:var(--text-soft)}
+
+/* 搜索框 */
+.wiki-search{position:relative;flex:1 1 auto;max-width:540px;margin-left:auto}
+.wiki-search__box{position:relative;display:flex;align-items:center}
+.wiki-search__icon{position:absolute;left:13px;color:var(--text-faint);font-size:15px;pointer-events:none}
+.wiki-search input[type=search]{
+  width:100%;height:40px;padding:0 84px 0 36px;
+  border:1px solid var(--line);border-radius:20px;background:var(--brand-light);
+  font-size:14px;color:var(--text);outline:none;transition:.15s;
+}
+.wiki-search input[type=search]:focus{
+  border-color:var(--brand-mid);background:#fff;
+  box-shadow:0 0 0 3px rgba(32,132,121,.13);
+}
+.wiki-search__kbd{
+  position:absolute;right:12px;font-size:11px;color:var(--text-faint);
+  border:1px solid var(--line);border-radius:6px;padding:1px 7px;background:#fff;
+}
+.search-results{
+  position:absolute;top:calc(100% + 8px);left:0;right:0;max-height:min(70vh,560px);overflow-y:auto;
+  background:#fff;border:1px solid var(--line);border-radius:14px;
+  box-shadow:0 14px 40px rgba(12,60,56,.18);padding:8px;z-index:60;
+}
+.search-results[hidden]{display:none}
+.search-empty{padding:18px 14px;color:var(--text-soft);font-size:14px;text-align:center}
+.search-item{display:block;padding:10px 12px;border-radius:9px;color:var(--text)}
+.search-item:hover,.search-item.active{background:var(--brand-light);text-decoration:none}
+.search-item__title{font-weight:700;color:var(--brand-dark);font-size:14px;margin-bottom:2px}
+.search-item__snippet{font-size:13px;color:var(--text-soft);line-height:1.6}
+.search-item__snippet mark{background:#ffe9a8;color:inherit;padding:0 1px;border-radius:3px}
+.search-count{padding:6px 12px 8px;font-size:12px;color:var(--text-faint)}
+
+.wiki-topnav{
+  display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+  font-size:13px;font-weight:600;color:var(--brand-dark);
+  border:1px solid var(--line);border-radius:9px;padding:8px 12px;
+}
+.wiki-topnav:hover{background:var(--brand-light);text-decoration:none}
+
+/* ---------------- 主体三栏 ---------------- */
+.wiki-body{display:flex;align-items:flex-start;max-width:1680px;margin:0 auto}
+
+/* 左侧边栏 */
+.wiki-sidebar{
+  position:sticky;top:var(--topbar-h);flex:0 0 var(--sidebar-w);width:var(--sidebar-w);
+  height:calc(100vh - var(--topbar-h));overflow-y:auto;
+  padding:16px 10px 60px;border-right:1px solid var(--line);background:#fbfdfc;
+}
+.sidebar-group{margin-bottom:14px}
+.sidebar-group__label{
+  font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--text-faint);
+  padding:8px 12px 6px;text-transform:uppercase;
+}
+.sidebar-group ul{list-style:none;margin:0;padding:0}
+.sidebar-group a{
+  display:block;padding:8px 12px;border-radius:8px;font-size:14px;color:#2c4a55;
+  line-height:1.5;border-left:3px solid transparent;
+}
+.sidebar-group a:hover{background:var(--brand-light);color:var(--brand-dark);text-decoration:none}
+.sidebar-group a.active{
+  background:var(--brand-light);color:var(--brand-dark);font-weight:700;
+  border-left-color:var(--brand-mid);
+}
+
+/* 中间正文 */
+.wiki-main{flex:1 1 auto;min-width:0;padding:26px clamp(16px,3vw,52px) 70px;max-width:1000px;margin:0 auto}
+.wiki-breadcrumb{font-size:13px;color:var(--text-faint);margin-bottom:14px}
+.wiki-breadcrumb a{color:var(--text-soft)}
+.wiki-breadcrumb span{color:var(--brand-dark);font-weight:600}
+.wiki-article{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:clamp(22px,3vw,44px);box-shadow:0 1px 2px rgba(20,60,60,.04);
+}
+.wiki-pager{display:flex;justify-content:space-between;gap:14px;margin-top:20px}
+.wiki-pager a{
+  flex:1;border:1px solid var(--line);border-radius:10px;padding:12px 16px;background:#fff;
+  font-size:14px;color:var(--text-soft);
+}
+.wiki-pager a:hover{border-color:var(--brand-mid);text-decoration:none}
+.wiki-pager a b{display:block;color:var(--brand-dark);font-size:15px;margin-top:2px}
+.wiki-pager a.next{text-align:right}
+
+/* 右侧目录 */
+.wiki-toc{
+  position:sticky;top:var(--topbar-h);flex:0 0 var(--toc-w);width:var(--toc-w);
+  height:calc(100vh - var(--topbar-h));overflow-y:auto;padding:30px 16px 60px;
+  border-left:1px solid var(--line);
+}
+.wiki-toc__title{font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--text-faint);margin:0 0 10px 10px}
+.wiki-toc nav{list-style:none;margin:0;padding:0;border-left:1px solid var(--line-soft)}
+.wiki-toc a{
+  display:block;padding:5px 10px;font-size:13px;color:var(--text-soft);line-height:1.5;
+  border-left:2px solid transparent;margin-left:-1px;
+}
+.wiki-toc a:hover{color:var(--brand-dark);text-decoration:none}
+.wiki-toc a.lv3{padding-left:24px;font-size:12.5px}
+.wiki-toc a.active{color:var(--brand-dark);font-weight:700;border-left-color:var(--brand-mid);background:#f3f9f7}
+.wiki-toc__empty{font-size:13px;color:var(--text-faint);padding-left:10px}
+
+/* 遮罩 & 悬浮目录按钮（移动端） */
+.wiki-overlay{position:fixed;inset:0;background:rgba(12,40,40,.42);z-index:34;opacity:0;visibility:hidden;transition:.2s}
+.wiki-overlay.show{opacity:1;visibility:visible}
+.wiki-toc-btn{
+  display:none;position:fixed;right:18px;bottom:22px;z-index:36;
+  padding:11px 16px;border:0;border-radius:22px;background:var(--brand);color:#fff;
+  font-size:14px;box-shadow:0 6px 18px rgba(15,94,86,.35);cursor:pointer;
+}
+
+/* ---------------- 正文排版 ---------------- */
+.wiki-article h1{font-size:clamp(24px,3.4vw,30px);line-height:1.3;color:var(--brand-dark);margin:0 0 20px;padding-bottom:12px;border-bottom:2px solid var(--brand-mid)}
+.wiki-article h2{font-size:21px;color:var(--brand-ink);margin:40px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.wiki-article h3{font-size:17px;color:var(--brand-dark);margin:30px 0 10px}
+.wiki-article p{margin:14px 0}
+.wiki-article ul,.wiki-article ol{margin:14px 0;padding-left:26px}
+.wiki-article li{margin:6px 0}
+.wiki-article strong{color:#123c38}
+.wiki-article kbd{
+  display:inline-block;border:1px solid #c9d7d3;border-bottom-width:2px;background:#eef5f3;
+  padding:1px 7px;border-radius:5px;font-size:.85em;font-family:inherit;color:#0f5e56;line-height:1.5;
+}
+.wiki-article code{
+  background:#eef5f2;color:#0f5e56;padding:1px 6px;border-radius:5px;font-size:.9em;
+  font-family:"JetBrains Mono",Consolas,"Courier New",monospace;overflow-wrap:anywhere;
+}
+.wiki-article blockquote{
+  margin:18px 0;padding:12px 18px;background:#f2f8f6;border-left:4px solid var(--brand-mid);
+  border-radius:0 8px 8px 0;color:#2c4a46;font-size:.96em;
+}
+.wiki-article aside.callout{
+  background:#edf5f1;border-left:4px solid #278076;border-radius:0 8px 8px 0;
+  padding:15px 20px;margin:20px 0;
+}
+.wiki-article aside.callout strong{color:#134c46}
+.wiki-article hr{border:0;border-top:1px solid var(--line);margin:28px 0}
+
+/* 表格 */
+.wiki-article table{
+  width:100%;border:1px solid #d7e3e4;border-radius:12px;overflow:hidden;
+  border-collapse:separate;border-spacing:0;background:#fff;color:#243b48;
+  font-size:.92em;margin:18px 0;
+}
+.wiki-article th{background:var(--brand-ink);color:#fff;font-weight:650;letter-spacing:.03em;padding:11px 14px;text-align:left}
+.wiki-article td{padding:10px 14px;border-bottom:1px solid #dce7e8;text-align:left;vertical-align:top}
+.wiki-article tr:last-child td{border-bottom:0}
+.wiki-article .table-item td:first-child{font-weight:700;color:#155e59}
+.wiki-article .table-item td{background:#f2f7f7}
+.wiki-article .table-shots td{padding:12px 14px 15px}
+.wiki-article .table-shots:last-child td{border-bottom:0}
+
+/* ---------------- 截图组件（还原原始样式） ---------------- */
+.wiki-article figure{margin:20px 0;min-width:0}
+.wiki-article figure figcaption{color:var(--text-soft);font-size:13px}
+
+.shotpair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:14px;align-items:stretch;margin:12px 0 22px}
+.table-shots .shotpair{margin:0}
+.shotpair figure{margin:0}
+.shotpair .shot{background:#fff;border:1px solid #d6e3e5;border-radius:10px;overflow:hidden;padding:0;display:flex;flex-direction:column}
+.shot-title{padding:8px 12px;background:#edf5f4;color:var(--brand-ink);font-size:13px;font-weight:700;display:flex;align-items:center;gap:8px}
+.shot-title b{border-radius:50%;background:#18776d;color:#fff;display:grid;place-items:center;width:20px;height:20px;font-size:12px;flex:0 0 auto}
+.shot-stage{min-height:140px;display:flex;align-items:center;justify-content:center;padding:10px;background:#f4f7f8}
+.shot-image{
+  border:0;padding:0;cursor:zoom-in;display:inline-block;position:relative;max-width:100%;
+  background:#fff;box-shadow:0 2px 12px rgba(21,45,57,.12);line-height:0;
+}
+.shot-image:focus-visible{outline:3px solid #127568;outline-offset:2px}
+.shot-image img{display:block;width:auto;height:auto;max-width:100%;max-height:300px;margin:0}
+.shotpair figcaption{padding:9px 12px 12px;border-top:1px solid #e4eeee;color:#38525e;font-size:13px;line-height:1.55;flex:1;margin:0}
+.focusbox{position:absolute;outline:2px solid #ef802b;box-shadow:0 0 0 1px #fff;border-radius:3px;pointer-events:none}
+
+/* 单张参考截图 */
+figure.reference-shot{border:1px solid #d6e3e5;border-radius:10px;overflow:hidden;background:#fff}
+figure.reference-shot .shot-stage{min-height:0;height:auto}
+figure.reference-shot .shot-image img{max-height:420px;object-fit:contain}
+figure.reference-shot figcaption{padding:10px 12px;border-top:1px solid #e4eeee}
+
+/* interface-overview 组件 */
+.interface-figure{margin:18px 0}
+.interface-image{width:100%;margin:0;padding:0;display:block;box-shadow:0 2px 12px rgba(21,45,57,.12)}
+.interface-image img{width:100%;height:auto;display:block}
+.overview-pin{
+  position:absolute;width:clamp(14px,2.4vw,26px);height:clamp(14px,2.4vw,26px);
+  font-size:clamp(9px,1.4vw,14px);border:1px solid #fff;transform:translate(-50%,-50%);
+  box-shadow:0 0 0 1px #123a40;pointer-events:none;
+}
+.overview-pin,.overview-legend li>span{
+  border-radius:50%;background:#08766c;color:#fff;font-weight:800;display:grid;place-items:center;
+}
+.overview-legend{list-style:none;margin:16px 0 30px;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 16px}
+.overview-legend li{
+  padding:10px 12px;border:1px solid #dce7e8;border-radius:8px;
+  display:grid;grid-template-columns:24px 1fr;gap:10px;align-items:start;
+}
+.overview-legend li>span{height:24px;font-size:13px}
+.overview-legend p{margin:3px 0 0;font-size:14px;color:var(--text-soft)}
+.overview-legend strong{display:block}
+
+/* v1.2 更新提示框 */
+.update-v12{
+  border:1px solid #d9e7e3;border-left:4px solid #278076;background:#fbfefd;
+  border-radius:0 8px 8px 0;padding:14px clamp(12px,2vw,22px);margin:16px 0 30px;
+}
+.update-v12 h3{margin:0 0 10px}
+.update-v12 ol,.update-v12 ul{margin:10px 0;padding-left:24px}
+.update-v12 kbd{border:1px solid #c9d7d3;background:#eef5f3;padding:1px 5px;border-radius:4px;font-size:.85em;font-family:inherit}
+.update-v12 .shotpair img{max-height:300px}
+
+/* 首页 */
+.doc-kicker{
+  display:inline-block;margin:0 0 12px;padding:3px 12px;border-radius:20px;
+  background:var(--brand-light);color:var(--brand-dark);font-size:13px;font-weight:700;letter-spacing:.04em;
+}
+.home-actions{display:flex;flex-wrap:wrap;gap:12px;margin:22px 0 8px}
+.home-btn{
+  display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:10px;
+  border:1px solid var(--line);background:#fff;color:var(--brand-dark);font-weight:600;font-size:14px;
+}
+.home-btn:hover{border-color:var(--brand-mid);text-decoration:none;background:var(--brand-light)}
+.home-btn--primary{background:var(--brand);color:#fff;border-color:var(--brand)}
+.home-btn--primary:hover{background:var(--brand-dark);color:#fff}
+.home-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:12px;margin:14px 0 8px}
+.home-card{
+  display:flex;align-items:center;gap:12px;padding:13px 15px;border:1px solid var(--line);
+  border-radius:10px;background:#fff;color:var(--text);transition:.15s;
+}
+.home-card:hover{border-color:var(--brand-mid);box-shadow:0 4px 14px rgba(15,94,86,.1);text-decoration:none;transform:translateY(-1px)}
+.home-card__no{
+  flex:0 0 auto;min-width:34px;height:34px;padding:0 6px;border-radius:9px;background:var(--brand-light);
+  color:var(--brand-dark);font-weight:800;font-size:13px;display:grid;place-items:center;
+}
+.home-card__t{font-size:14px;font-weight:600;line-height:1.4}
+
+/* 图片放大 */
+.wiki-zoom{border:0;padding:0;background:transparent;max-width:96vw;max-height:94vh}
+.wiki-zoom::backdrop{background:rgba(10,30,30,.82)}
+.wiki-zoom__inner{position:relative;background:#fff;border-radius:10px;padding:10px;max-height:94vh}
+.wiki-zoom img{display:block;max-width:calc(94vw - 40px);max-height:88vh;width:auto;height:auto;border-radius:6px}
+.wiki-zoom__close{
+  position:absolute;top:-14px;right:-14px;width:38px;height:38px;border-radius:50%;
+  border:0;background:#fff;color:#333;font-size:20px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.3);
+}
+
+/* 加载 / 错误 */
+.wiki-loading,.wiki-error{padding:40px 10px;text-align:center;color:var(--text-soft)}
+.wiki-error{color:#b4432f}
+
+/* 页脚 */
+.wiki-footer{
+  border-top:1px solid var(--line);background:#fbfdfc;color:var(--text-faint);
+  font-size:13px;text-align:center;padding:22px 18px;line-height:1.9;
+}
+.wiki-footer a{color:var(--text-soft)}
+
+/* ---------------- 响应式 ---------------- */
+@media(max-width:1320px){.wiki-toc{display:none}}
+@media(max-width:980px){
+  .wiki-menu-btn{display:inline-flex}
+  .wiki-sidebar{
+    position:fixed;left:0;top:var(--topbar-h);z-index:35;
+    transform:translateX(-102%);transition:transform .22s ease;
+    box-shadow:6px 0 26px rgba(12,50,48,.16);background:#fff;width:280px;flex-basis:280px;
+  }
+  .wiki-sidebar.open{transform:none}
+  .wiki-toc-btn{display:block}
+  .wiki-toc{
+    display:block;position:fixed;right:0;top:var(--topbar-h);z-index:36;
+    width:250px;background:#fff;transform:translateX(102%);transition:transform .22s ease;
+    box-shadow:-6px 0 26px rgba(12,50,48,.16);
+  }
+  .wiki-toc.open{transform:none}
+  .wiki-topnav{display:none}
+  .wiki-main{padding-left:16px;padding-right:16px}
+}
+@media(max-width:620px){
+  .wiki-brand__text b{font-size:15px}
+  .wiki-article{padding:20px 16px}
+  .shotpair{grid-template-columns:1fr}
+  .wiki-article .shot-image img{max-height:240px}
+  .overview-legend{grid-template-columns:1fr}
+  .wiki-search input[type=search]{padding-right:14px}
+  .wiki-search__kbd{display:none}
+}

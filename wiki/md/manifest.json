@@ -1,0 +1,96 @@
+{
+  "title": "Airport Canvas 操作教程",
+  "version": "1.3",
+  "groups": [
+    {
+      "label": "开始",
+      "items": [
+        {
+          "id": "overview",
+          "title": "界面总览",
+          "file": "overview.md"
+        },
+        {
+          "id": "workflow",
+          "title": "实战流程｜从参考图到航图导出",
+          "file": "workflow.md"
+        }
+      ]
+    },
+    {
+      "label": "功能章节",
+      "items": [
+        {
+          "id": "ch01",
+          "title": "01　工程与工作区",
+          "file": "ch01.md"
+        },
+        {
+          "id": "ch02",
+          "title": "02　底图与比例校准",
+          "file": "ch02.md"
+        },
+        {
+          "id": "ch03",
+          "title": "03　跑道与端部设施",
+          "file": "ch03.md"
+        },
+        {
+          "id": "ch04",
+          "title": "04　滑行道、联络道与快速脱离道",
+          "file": "ch04.md"
+        },
+        {
+          "id": "ch05",
+          "title": "05　F6 分段、编号与末端截断",
+          "file": "ch05.md"
+        },
+        {
+          "id": "ch06",
+          "title": "06　机坪、航站楼与廊桥",
+          "file": "ch06.md"
+        },
+        {
+          "id": "ch07",
+          "title": "07　机位、停止线与批量布置",
+          "file": "ch07.md"
+        },
+        {
+          "id": "ch08",
+          "title": "08　服务车道、标线与关闭",
+          "file": "ch08.md"
+        },
+        {
+          "id": "ch09",
+          "title": "09　F5 标识与标记牌",
+          "file": "ch09.md"
+        },
+        {
+          "id": "ch10",
+          "title": "10　F7 助航灯光",
+          "file": "ch10.md"
+        },
+        {
+          "id": "ch11",
+          "title": "11　F8 模拟航图与页面排版",
+          "file": "ch11.md"
+        },
+        {
+          "id": "ch12",
+          "title": "12　导出、审阅与交付",
+          "file": "ch12.md"
+        },
+        {
+          "id": "ch13",
+          "title": "13　地面标记模板逐项速查",
+          "file": "ch13.md"
+        },
+        {
+          "id": "ch14",
+          "title": "14　菜单命令与默认界面入口",
+          "file": "ch14.md"
+        }
+      ]
+    }
+  ]
+}
